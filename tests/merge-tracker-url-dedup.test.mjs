@@ -12,6 +12,9 @@ import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+// The written cell is a markdown link since #3516; the KEY is its href, so the
+// assertions below read the href and check the rendering separately.
+import { extractCellUrl, extractReqNumber } from '../tracker-parse.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MERGE = join(HERE, '..', 'merge-tracker.mjs');
@@ -39,11 +42,12 @@ function addTsv(env, name, cols) {
   writeFileSync(join(env.addDir, name), cols.join('\t'));
 }
 function runMerge(env, args = []) {
-  // Pin the data root to the fixture and drop every other CAREER_OPS_* override,
-  // the way merge-tracker-cli-roots.test.mjs does. Spreading process.env alone
-  // let CAREER_OPS_ROOT, CAREER_OPS_DATA_DIR, CAREER_OPS_BATCH_STATE and
-  // CAREER_OPS_CODE_ROOT through from whoever ran the suite, so a developer's
-  // real batch-state could decide whether a fixture row merged.
+  // Pin the data root and the batch state to the fixture and drop every other
+  // CAREER_OPS_* override, the way merge-tracker-cli-roots.test.mjs does.
+  // Spreading process.env alone let CAREER_OPS_ROOT, CAREER_OPS_DATA_DIR,
+  // CAREER_OPS_BATCH_STATE and CAREER_OPS_CODE_ROOT through from whoever ran the
+  // suite, so a developer's real batch-state could decide whether a fixture row
+  // merged. Unset, the batch state is the checkout's, which has the same effect.
   const childEnv = {
     ...process.env,
     CAREER_OPS_ROOT: env.base,
@@ -52,9 +56,8 @@ function runMerge(env, args = []) {
     CAREER_OPS_BATCH_STATE: isolatedBatchStatePath(env.addDir),
   };
   delete childEnv.CAREER_OPS_DATA_DIR;
-  delete childEnv.CAREER_OPS_BATCH_STATE;
   delete childEnv.CAREER_OPS_CODE_ROOT;
-  return execFileSync('node', [MERGE, ...args], { encoding: 'utf-8', env: childEnv });
+  return execFileSync('node', [MERGE, '--allow-headerless', ...args], { encoding: 'utf-8', env: childEnv });
 }
 function trackerRows(env) {
   // Exclude the markdown separator PRECISELY (not any `---`) so rows whose URL
@@ -70,6 +73,10 @@ function urlCell(row) {
   const cells = row.split('|').map(s => s.trim());
   // split() yields a leading and trailing empty from the surrounding pipes.
   return cells[cells.length - 2] ?? '';
+}
+/** The posting URL the row keys on, whichever form the cell is written in. */
+function urlHref(row) {
+  return extractCellUrl(urlCell(row));
 }
 const cleanup = (env) => rmSync(env.base, { recursive: true, force: true });
 
@@ -98,7 +105,11 @@ ok('a NEW row is written WITH its URL (the key must exist to ever match)', () =>
     runMerge(env);
     const rows = trackerRows(env);
     assert.equal(rows.length, 1);
-    assert.equal(urlCell(rows[0]), url, 'new row carries its posting URL');
+    assert.equal(urlHref(rows[0]), url, 'new row carries its posting URL');
+    // ...and carries it as a labelled link (#3516) rather than a bare 141-char
+    // URL. The label is derived, so it is asserted exactly: a hand-rolled one
+    // could contain a pipe and shift every later column.
+    assert.equal(urlCell(rows[0]), `[greenhouse](${url})`, 'new row renders the URL as a labelled markdown link');
 
     // …and the key is live immediately: a second TSV for a DIFFERENT posting at
     // the same company, with a fuzzy-matching title, must not collapse into it.
@@ -122,7 +133,10 @@ ok('THE REGRESSION: a 9-col re-eval UPDATES a URL-bearing row, never duplicates 
     const rows = trackerRows(env);
     assert.equal(rows.length, 1, `expected the row to be UPDATED, got ${rows.length} rows (duplicate)`);
     assert.ok(rows[0].includes('4.4/5'), 're-eval score written through');
-    assert.equal(urlCell(rows[0]), url, 'the row kept its key');
+    // The row was written in the PRE-#3516 bare form and the addition carries
+    // no url at all: the key must survive both the missing field and the cell's
+    // change of form.
+    assert.equal(urlHref(rows[0]), url, 'the row kept its key');
   } finally { cleanup(env); }
 });
 
@@ -158,7 +172,7 @@ ok('an update keeps the URL cell (key survives a re-eval)', () => {
     runMerge(env);
     const rows = trackerRows(env);
     assert.equal(rows.length, 1);
-    assert.equal(urlCell(rows[0]), url, 'update path did not blank the URL cell');
+    assert.equal(urlHref(rows[0]), url, 'update path did not blank the URL cell');
     assert.ok(rows[0].includes('4.4/5'), 're-eval score written through');
   } finally { cleanup(env); }
 });
@@ -416,6 +430,173 @@ ok('UNCHANGED: an addition with no URL cannot claim a row whose posting is known
   assert.equal(rows.length, 2, 'an absent key stays UNKNOWN, so the unkeyed addition inserts');
 });
 
+// ─────────────── which URL the merged row keys on ───────────────
+//
+// The cases above prove WHETHER an aggregator sighting merges. These pin which
+// URL the merged row is left keyed on. The employer URL is canonical, so an
+// aggregator sighting of an employer-keyed row must not take over the URL cell:
+// it goes to Notes, and the employer URL stays the dedup key.
+const notesCell = (row) => row.split('|').map(s => s.trim())[9];
+
+ok('THE BUG (#6621): an aggregator sighting keeps the employer URL as the key', () => {
+  const employer = 'https://boards.greenhouse.io/acme/jobs/7001';
+  const aggregator = 'https://www.linkedin.com/jobs/view/4001';
+  const rows = mergeTwoWithUrls(employer, aggregator, 'Applied');
+  assertMerged(rows, 'employer row, aggregator sighting');
+  assert.equal(urlHref(rows[0]), employer, 'the employer URL stays in the URL column');
+  assert.ok(notesCell(rows[0]).endsWith(`Also listed at ${aggregator}`),
+    `the aggregator URL is recorded in Notes, got: ${notesCell(rows[0])}`);
+  assert.ok(rows[0].includes('Applied'), 'status is untouched');
+});
+
+ok('WHY IT MATTERS: after a sighting, a different employer opening still gets its own row', () => {
+  // Re-keyed on LinkedIn, the Applied row reads as UNKNOWN against any employer
+  // URL, so a second opening with the same title fuzzy-matched it and rewrote
+  // its score, report and URL to the other job, still marked Applied.
+  const env = makeEnv();
+  try {
+    writeTracker(env, [
+      '| 1 | 2026-06-01 | Acme | Director of Marketing | 4.0/5 | Applied | ❌ | [1](reports/1-acme.md) | n | https://boards.greenhouse.io/acme/jobs/7001 |',
+    ]);
+    addTsv(env, '2-acme.tsv', ['2', '2026-06-03', 'Acme', 'Director of Marketing', 'Evaluated', '4.1/5', '❌',
+      '[2](reports/2-acme.md)', 'n', 'https://www.linkedin.com/jobs/view/4001']);
+    runMerge(env);
+    addTsv(env, '3-acme.tsv', ['3', '2026-06-05', 'Acme', 'Director of Marketing', 'Evaluated', '3.1/5', '❌',
+      '[3](reports/3-acme.md)', 'second opening', 'https://boards.greenhouse.io/acme/jobs/7002']);
+    runMerge(env);
+    const rows = trackerRows(env);
+    assert.equal(rows.length, 2, `the second opening must get its own row, got ${rows.length}`);
+    const applied = rows.find(r => r.split('|')[1].trim() === '1');
+    assert.equal(urlHref(applied), 'https://boards.greenhouse.io/acme/jobs/7001', 'the Applied row still names the job applied to');
+    assert.ok(applied.includes('4.1/5') && applied.includes('Applied'), 'the Applied row is not overwritten by the other opening');
+  } finally { cleanup(env); }
+});
+
+ok('UNCHANGED: an employer URL replaces an aggregator key', () => {
+  const employer = 'https://boards.greenhouse.io/acme/jobs/7001';
+  const rows = mergeTwoWithUrls('https://www.linkedin.com/jobs/view/4001', employer);
+  assertMerged(rows, 'aggregator row, employer sighting');
+  assert.equal(urlHref(rows[0]), employer, 'the row moves to the employer key');
+  assert.ok(!notesCell(rows[0]).includes('Also listed at'), 'no sighting note in this direction');
+});
+
+ok('an empty URL cell keeps the employer URL from the row\'s report', () => {
+  const env = makeEnv();
+  try {
+    const employer = 'https://boards.greenhouse.io/acme/jobs/7001';
+    writeFileSync(join(env.reportsDir, '1-acme.md'), `# Eval\n**URL:** ${employer}\n`);
+    writeTracker(env, [
+      '| 1 | 2026-06-01 | Acme | Director of Marketing | 4.0/5 | Applied | ❌ | [1](reports/1-acme.md) | n |  |',
+    ]);
+    addTsv(env, '2-acme.tsv', ['2', '2026-06-03', 'Acme', 'Director of Marketing', 'SKIP', '4.1/5', '❌',
+      '[2](reports/2-acme.md)', 'n', 'https://www.linkedin.com/jobs/view/4001']);
+    runMerge(env);
+    const rows = trackerRows(env);
+    assertMerged(rows, 'report-keyed row, aggregator sighting');
+    // The update replaces the report link, so without this the employer URL
+    // the row keyed on through report 1 would be gone from the row entirely.
+    assert.equal(urlHref(rows[0]), employer, 'the report\'s employer URL is written into the cell');
+  } finally { cleanup(env); }
+});
+
+ok('a repeated aggregator sighting is recorded in Notes once', () => {
+  const env = makeEnv();
+  try {
+    const aggregator = 'https://www.linkedin.com/jobs/view/4001';
+    writeTracker(env, [
+      '| 1 | 2026-06-01 | Acme | Director of Marketing | 4.0/5 | Evaluated | ❌ | [1](reports/1-acme.md) | n | https://boards.greenhouse.io/acme/jobs/7001 |',
+    ]);
+    addTsv(env, '2-acme.tsv', ['2', '2026-06-03', 'Acme', 'Director of Marketing', 'Evaluated', '4.1/5', '❌',
+      '[2](reports/2-acme.md)', 'n', aggregator]);
+    runMerge(env);
+    addTsv(env, '3-acme.tsv', ['3', '2026-06-05', 'Acme', 'Director of Marketing', 'Evaluated', '4.2/5', '❌',
+      '[3](reports/3-acme.md)', 'n', aggregator]);
+    runMerge(env);
+    const rows = trackerRows(env);
+    assert.equal(rows.length, 1, `expected one row, got ${rows.length}`);
+    assert.ok(rows[0].includes('4.2/5'), 'the second sighting merged too');
+    assert.equal(notesCell(rows[0]).split(`Also listed at ${aggregator}`).length - 1, 1,
+      `the sighting is noted once, got: ${notesCell(rows[0])}`);
+  } finally { cleanup(env); }
+});
+
+ok('a sighting already in a Re-eval clause is not noted again', () => {
+  // mergeNotes() writes an addition's own Notes as `Re-eval {date} (…): {text}`.
+  // When that text is the sighting clause, it is already recorded: in the same
+  // update, and in every later one.
+  const env = makeEnv();
+  try {
+    const aggregator = 'https://www.linkedin.com/jobs/view/4001';
+    writeTracker(env, [
+      '| 1 | 2026-06-01 | Acme | Director of Marketing | 4.0/5 | Evaluated | ❌ | [1](reports/1-acme.md) | n | https://boards.greenhouse.io/acme/jobs/7001 |',
+    ]);
+    addTsv(env, '2-acme.tsv', ['2', '2026-06-03', 'Acme', 'Director of Marketing', 'Evaluated', '4.1/5', '❌',
+      '[2](reports/2-acme.md)', `Also listed at ${aggregator}`, aggregator]);
+    runMerge(env);
+    let rows = trackerRows(env);
+    assertMerged(rows, 'employer row, sighting stated in the addition\'s Notes');
+    const count = (row) => notesCell(row).split(`Also listed at ${aggregator}`).length - 1;
+    assert.equal(count(rows[0]), 1, `same update: noted once, got: ${notesCell(rows[0])}`);
+    addTsv(env, '3-acme.tsv', ['3', '2026-06-05', 'Acme', 'Director of Marketing', 'Evaluated', '4.2/5', '❌',
+      '[3](reports/3-acme.md)', 'n', aggregator]);
+    runMerge(env);
+    rows = trackerRows(env);
+    assert.equal(rows.length, 1, `expected one row, got ${rows.length}`);
+    assert.ok(rows[0].includes('4.2/5'), 'the later sighting merged too');
+    assert.equal(count(rows[0]), 1, `later update: still noted once, got: ${notesCell(rows[0])}`);
+    assert.equal(urlHref(rows[0]), 'https://boards.greenhouse.io/acme/jobs/7001', 'the employer URL stays the key');
+  } finally { cleanup(env); }
+});
+
+ok('a sighting is recorded even when an earlier noted URL contains it', () => {
+  // Notes are compared by clause, not substring: `…/jobs/view/4001` is inside
+  // `…/jobs/view/40010`, and the two are different listings.
+  const env = makeEnv();
+  try {
+    const noted = 'https://www.linkedin.com/jobs/view/40010';
+    const aggregator = 'https://www.linkedin.com/jobs/view/4001';
+    writeTracker(env, [
+      `| 1 | 2026-06-01 | Acme | Director of Marketing | 4.0/5 | Evaluated | ❌ | [1](reports/1-acme.md) | n. Also listed at ${noted} | https://boards.greenhouse.io/acme/jobs/7001 |`,
+    ]);
+    addTsv(env, '2-acme.tsv', ['2', '2026-06-03', 'Acme', 'Director of Marketing', 'Evaluated', '4.1/5', '❌',
+      '[2](reports/2-acme.md)', 'n', aggregator]);
+    runMerge(env);
+    const rows = trackerRows(env);
+    assertMerged(rows, 'employer row, a second LinkedIn sighting');
+    assert.equal(urlHref(rows[0]), 'https://boards.greenhouse.io/acme/jobs/7001', 'the employer URL stays the key');
+    const notes = notesCell(rows[0]);
+    assert.ok(notes.includes(`Also listed at ${noted}.`), `the earlier sighting stays, got: ${notes}`);
+    assert.ok(notes.endsWith(`Also listed at ${aggregator}`), `the new sighting is recorded, got: ${notes}`);
+  } finally { cleanup(env); }
+});
+
+ok('a sighting URL that reads as a req number is noted by host, not planted as a req', () => {
+  // LinkedIn builds its slug from the posting title, so a "Jr." title yields
+  // `/jobs/view/jr-…-4001`, which extractReqNumber() reads as the label `jr`
+  // followed by an id. Planted in Notes, it would become this row's req number
+  // and block every later fuzzy match against an addition carrying a real one.
+  // (The slug's title need not match the TSV role: matching reads the role cell.)
+  const aggregator = 'https://www.linkedin.com/jobs/view/jr-data-analyst-at-acme-4001';
+  assert.ok(extractReqNumber(`Also listed at ${aggregator}`), 'precondition: the full URL reads as a req number');
+  const rows = mergeTwoWithUrls('https://boards.greenhouse.io/acme/jobs/7001', aggregator);
+  assertMerged(rows, 'employer row, LinkedIn "Jr." slug sighting');
+  assert.equal(urlHref(rows[0]), 'https://boards.greenhouse.io/acme/jobs/7001', 'the employer URL stays the key');
+  assert.ok(notesCell(rows[0]).endsWith('Also listed at www.linkedin.com'), `got: ${notesCell(rows[0])}`);
+  assert.equal(extractReqNumber(notesCell(rows[0])), null, 'Notes carry no req number');
+});
+
+ok('a sighting whose host also reads as a req number is noted without the host', () => {
+  // `jobg8.com` reads as the label `job` followed by the id `g8`, so naming the
+  // host would plant the same req number the host-only fallback above avoids.
+  const aggregator = 'https://www.jobg8.com/jobs/4001';
+  assert.ok(extractReqNumber('Also listed at www.jobg8.com'), 'precondition: the host reads as a req number');
+  const rows = mergeTwoWithUrls('https://boards.greenhouse.io/acme/jobs/7001', aggregator);
+  assertMerged(rows, 'employer row, JobG8 sighting');
+  assert.equal(urlHref(rows[0]), 'https://boards.greenhouse.io/acme/jobs/7001', 'the employer URL stays the key');
+  assert.ok(notesCell(rows[0]).endsWith('Also listed on an aggregator board'), `got: ${notesCell(rows[0])}`);
+  assert.equal(extractReqNumber(notesCell(rows[0])), null, 'Notes carry no req number');
+});
+
 // ─────────────── …but the POSTING ID on one aggregator still is ───────────────
 //
 // "Aggregator on either side → unknown" was too coarse. Two DIFFERENT job IDs
@@ -473,6 +654,64 @@ ok('KNOWN LIMITATION: an unmapped aggregator id shape over-merges two requisitio
     'https://www.glassdoor.com/job-listing/director-of-marketing-acme-JV_1.htm',
     'https://www.glassdoor.com/job-listing/director-of-marketing-acme-JV_2.htm');
   assertMerged(rows, 'no id rule for this board yet → fuzzy tier still decides');
+});
+
+// ─────────────── a language param on one URL of a pair ───────────────
+//
+// An ATS that serves every language version of one posting at one URL tells
+// them apart by a param (Recruitee `?lang=`, Personio `?language=`). The bare
+// URL is the posting's default version, whose language it does not say. So a
+// bare URL against one with a param is not proof of two postings — the report
+// tiers still match across it — but not proof of one either, so the fuzzy
+// company+role tier stays blocked. Two known, different languages are two
+// language versions and stay two rows.
+
+ok('a SKIPped bare row does not swallow a new evaluation of the English version', () => {
+  const rows = mergeTwoWithUrls(
+    'https://acme.recruitee.com/o/director-of-marketing',
+    'https://acme.recruitee.com/o/director-of-marketing?lang=en', 'SKIP');
+  assert.equal(rows.length, 2, 'the English evaluation gets its own row');
+  const skipped = rows.find(r => r.split('|')[1].trim() === '1');
+  assert.ok(skipped && skipped.includes('SKIP') && skipped.includes('4.0/5') && skipped.includes('1-acme.md'),
+    'the SKIP row is untouched');
+});
+
+ok('bare URL vs ?lang= with a new report is not folded by title (both directions)', () => {
+  assert.equal(mergeTwoWithUrls(
+    'https://acme.recruitee.com/o/director-of-marketing',
+    'https://acme.recruitee.com/o/director-of-marketing?lang=de').length, 2, 'bare row, ?lang= addition');
+  assert.equal(mergeTwoWithUrls(
+    'https://acme.jobs.personio.de/job/7001?language=en',
+    'https://acme.jobs.personio.de/job/7001').length, 2, '?language= row, bare addition');
+});
+
+ok('two known, different languages of one page stay TWO rows', () => {
+  const rows = mergeTwoWithUrls(
+    'https://acme.recruitee.com/o/director-of-marketing?lang=de',
+    'https://acme.recruitee.com/o/director-of-marketing?lang=en');
+  assert.equal(rows.length, 2, 'two language versions of one posting are two rows');
+});
+
+ok('a language param does not hide a different page: still TWO rows', () => {
+  const rows = mergeTwoWithUrls(
+    'https://acme.recruitee.com/o/director-of-marketing',
+    'https://acme.recruitee.com/o/head-of-marketing?lang=de');
+  assert.equal(rows.length, 2, 'different paths are different postings, whatever the language');
+});
+
+ok('a re-evaluation of the same report updates the row across bare URL vs ?lang=', () => {
+  const env = makeEnv();
+  try {
+    writeTracker(env, [
+      '| 1 | 2026-06-01 | Acme | Director of Marketing | 4.0/5 | Evaluated | ❌ | [1](reports/1-acme.md) | n | https://acme.recruitee.com/o/director-of-marketing?lang=en |',
+    ]);
+    addTsv(env, '1-acme.tsv', ['1', '2026-06-03', 'Acme', 'Director of Marketing', 'Evaluated', '4.1/5', '❌',
+      '[1](reports/1-acme.md)', 're-eval', 'https://acme.recruitee.com/o/director-of-marketing']);
+    runMerge(env);
+    const rows = trackerRows(env);
+    assert.equal(rows.length, 1, `expected the row to be UPDATED through the report number, got ${rows.length} rows`);
+    assert.ok(rows[0].includes('4.1/5'), 're-eval score written through');
+  } finally { cleanup(env); }
 });
 
 ok('row with `---` in its URL (Workday slug) stays visible to dedup', () => {

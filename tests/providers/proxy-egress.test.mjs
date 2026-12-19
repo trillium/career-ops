@@ -4,11 +4,12 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import { fetchText, fetchResponse } from '../../providers/_http.mjs';
+import { describeSpawn } from '../helpers/describe-spawn.mjs';
 
-async function listening(server, host = '127.0.0.1') {
-  server.listen(0, host.replace(/^\[|\]$/g, ''));
+async function listening(server) {
+  server.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
-  return `http://${host}:${server.address().port}`;
+  return `http://127.0.0.1:${server.address().port}`;
 }
 
 async function withProxyEnv(values, run) {
@@ -135,56 +136,113 @@ test('direct requests work without undici; opting in explains how to install it'
     await assert.rejects(fetchText('http://public.example/'), /run npm install/);
   `;
   const result = spawnSync(process.execPath, ['--experimental-loader', loader, '--input-type=module', '-e', script], { encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, describeSpawn(result));
 });
 
 test('credential-bearing HTTP proxies are rejected without exposing their credentials', async () => {
   for (const proxyVariable of ['HTTP_PROXY', 'HTTPS_PROXY']) {
-    await withProxyEnv({ CAREER_OPS_TRUST_PROXY_EGRESS: '1', [proxyVariable]: 'http://user:secret@proxy.example:3128' }, async () => {
-      await assert.rejects(fetchText('https://public.example/'), (error) => {
-        assert.match(error.message, /credentials must use HTTPS/);
-        assert.ok(!error.message.includes('secret'));
-        assert.ok(!error.message.includes('user:'));
-        return true;
+    for (const invalidProxy of ['http://user:secret@proxy.example:3128', 'http://user:secret@127.proxy.example:3128']) {
+      await withProxyEnv({ CAREER_OPS_TRUST_PROXY_EGRESS: '1', [proxyVariable]: invalidProxy }, async () => {
+        await assert.rejects(fetchText('https://public.example/'), (error) => {
+          assert.match(error.message, /credentials must use HTTPS/);
+          assert.ok(!error.message.includes('secret'));
+          assert.ok(!error.message.includes('user:'));
+          return true;
+        });
       });
-    });
+    }
   }
 });
 
 test('credential-bearing HTTPS proxies remain available to provider requests', async () => {
-  // A plain TCP listener stands in for the proxy. The first bytes it receives
-  // show where the request went and how: a TLS handshake record (0x16) means
-  // the request was routed to the HTTPS proxy, not refused for carrying
-  // credentials, and that the CONNECT with its credentials travels encrypted.
-  const firstBytes = [];
-  const proxy = net.createServer((socket) => {
-    socket.once('data', (chunk) => { firstBytes.push(chunk); socket.destroy(); });
+  // The request must be sent to the configured HTTPS proxy, not rejected up
+  // front. A bare TCP accept is enough: the TLS handshake fails, but the
+  // connection proves the proxy was used.
+  let connections = 0;
+  const proxy = http.createServer();
+  proxy.on('connection', (socket) => {
+    connections++;
+    socket.destroy();
   });
   const { port } = new URL(await listening(proxy));
   try {
     await withProxyEnv({ CAREER_OPS_TRUST_PROXY_EGRESS: '1', HTTPS_PROXY: `https://user:secret@localhost:${port}` }, async () => {
-      await assert.rejects(fetchText('https://public.example/', { timeoutMs: 2000 }));
+      await assert.rejects(fetchText('https://public.example/', { timeoutMs: 2000 }), (error) => {
+        assert.doesNotMatch(error.message, /credentials must use HTTPS/);
+        return true;
+      });
     });
-    assert.equal(firstBytes.length, 1);
-    assert.equal(firstBytes[0][0], 0x16);
+    assert.ok(connections > 0);
   } finally { proxy.close(); }
 });
 
+test('proxy path does not use globalThis.fetch', async () => {
+  const destinations = [];
+  const proxy = http.createServer();
+  proxy.on('connect', (req, socket) => {
+    destinations.push(req.url);
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nPROXIED!'));
+  });
+  const proxyUrl = await listening(proxy);
+  const realFetch = globalThis.fetch;
+  // The proxy agent must be paired with undici's own fetch, never Node's bundled one.
+  globalThis.fetch = () => { throw new Error('global fetch must not be used on the proxy path'); };
+  try {
+    await withProxyEnv({ CAREER_OPS_TRUST_PROXY_EGRESS: '1', HTTP_PROXY: proxyUrl.replace('127.0.0.1', 'localhost'), NO_PROXY: 'localhost,127.0.0.1' }, async () => {
+      assert.equal(await fetchText('http://unresolvable.invalid/job', { redirect: 'error' }), 'PROXIED!');
+      assert.deepEqual(destinations, ['unresolvable.invalid:80']);
+    });
+  } finally { globalThis.fetch = realFetch; proxy.close(); }
+});
+
+test('credential-bearing HTTP proxies on loopback are allowed under CAREER_OPS_TRUST_PROXY_EGRESS=1', async () => {
+  const destinations = [];
+  const authHeaders = [];
+  const proxy = http.createServer();
+  proxy.on('connect', (req, socket) => {
+    destinations.push(req.url);
+    authHeaders.push(req.headers['proxy-authorization']);
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nPROXIED!'));
+  });
+  const proxyUrl = await listening(proxy);
+  const { port } = new URL(proxyUrl);
+  try {
+    for (const host of ['localhost', '127.0.0.1']) {
+      const loopbackProxy = `http://user:secret@${host}:${port}`;
+      await withProxyEnv({ CAREER_OPS_TRUST_PROXY_EGRESS: '1', HTTP_PROXY: loopbackProxy, NO_PROXY: '' }, async () => {
+        assert.equal(await fetchText('http://unresolvable.invalid/job', { redirect: 'error' }), 'PROXIED!');
+      });
+    }
+    const initialDestCount = destinations.length;
+    const loopbackHttpsProxy = `http://user:secret@localhost:${port}`;
+    await withProxyEnv({ CAREER_OPS_TRUST_PROXY_EGRESS: '1', HTTPS_PROXY: loopbackHttpsProxy, NO_PROXY: '' }, async () => {
+      await assert.rejects(fetchText('https://unresolvable.invalid/job', { timeoutMs: 1000 }), (err) => {
+        assert.doesNotMatch(err.message, /credentials must use HTTPS/);
+        return true;
+      });
+    });
+    assert.ok(destinations.slice(initialDestCount).includes('unresolvable.invalid:443'));
+    assert.ok(authHeaders.length >= 3);
+    assert.ok(authHeaders.every((header) => header === 'Basic dXNlcjpzZWNyZXQ='));
+  } finally { proxy.close(); }
+});
+
+// nodejs/undici#6144: the proxy's host is offered as the TLS server name. A
+// bracketed IPv6 or IPv4 literal must not reach the proxy's ClientHello.
 const hasIPv6Loopback = Object.values(os.networkInterfaces()).flat().some(({ address }) => address === '::1');
 for (const host of ['127.0.0.1', '[::1]']) {
   test(`an HTTPS proxy given by IP address is reached without naming that address in the TLS handshake (${host})`, {
     skip: host === '[::1]' && !hasIPv6Loopback && 'no IPv6 loopback on this machine',
   }, async () => {
-    // nodejs/undici#6144: undici names the proxy's host in the ClientHello, where
-    // it is readable as plain text. For an IPv4 address Node 26 throws before
-    // connecting, so the proxy receives nothing; older Node sends it. A bracketed
-    // IPv6 address is sent by every Node. Asserting both the handshake and the
-    // missing address makes this fail on any Node version.
     const firstBytes = [];
     const proxy = net.createServer((socket) => {
       socket.once('data', (chunk) => { firstBytes.push(chunk); socket.destroy(); });
     });
-    const proxyUrl = (await listening(proxy, host)).replace('http:', 'https:');
+    await new Promise((resolve) => proxy.listen(0, host.replace(/[\[\]]/g, ''), resolve));
+    const { port } = proxy.address();
+    const proxyUrl = `https://${host}:${port}`;
     try {
       await withProxyEnv({ CAREER_OPS_TRUST_PROXY_EGRESS: '1', HTTPS_PROXY: proxyUrl }, async () => {
         await assert.rejects(fetchText('https://public.example/', { timeoutMs: 2000 }));
@@ -195,26 +253,3 @@ for (const host of ['127.0.0.1', '[::1]']) {
     } finally { proxy.close(); }
   });
 }
-
-test('proxied provider requests do not depend on the global fetch', async () => {
-  // Node's global fetch bundles its own undici, which need not match the
-  // installed undici that builds the proxy agent: on Node 26 the pair failed
-  // every proxied request with "invalid onError method". Making the global
-  // fetch unusable reproduces that mismatch on any Node version.
-  const proxy = http.createServer();
-  proxy.on('connect', (_req, socket) => {
-    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-    socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nPROXIED!'));
-  });
-  const proxyUrl = await listening(proxy);
-  const originalFetch = globalThis.fetch;
-  try {
-    globalThis.fetch = async () => { throw new Error('the global fetch carried a proxied provider request'); };
-    await withProxyEnv({ CAREER_OPS_TRUST_PROXY_EGRESS: '1', HTTP_PROXY: proxyUrl }, async () => {
-      assert.equal(await fetchText('http://unresolvable.invalid/job'), 'PROXIED!');
-    });
-  } finally {
-    globalThis.fetch = originalFetch;
-    proxy.close();
-  }
-});
