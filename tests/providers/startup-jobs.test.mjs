@@ -10,6 +10,7 @@ try {
   const mod = await import(pathToFileURL(join(ROOT, 'providers/startup-jobs.mjs')).href);
   const startupJobs = mod.default;
   const { parseStartupJobsFeed } = mod;
+  const { buildTitleFilter } = await import(pathToFileURL(join(ROOT, 'scan.mjs')).href);
 
   if (startupJobs.id === 'startup-jobs') pass('startup-jobs.id is "startup-jobs"');
   else fail(`startup-jobs.id is ${JSON.stringify(startupJobs.id)}`);
@@ -125,13 +126,62 @@ try {
     fail('the unattributed-employer item should have been dropped, not kept');
   }
 
-  // description: the <description> text ships in the same payload, so it is
-  // carried as plain text for content_filter / visa_filter (whitespace
-  // collapsed, markup stripped by the shared htmlToText helper).
-  if (jobs[0]?.description === 'Own the platform that powers the whole engineering org. Amsterdam, Netherlands · €130,000 – €160,000 per year') {
-    pass('parseStartupJobsFeed carries the <description> text as job.description');
+  // An entity-encoded "&amp;" in the TITLE itself (not just the company) must
+  // decode before title_filter sees it — an undecoded "&amp;" would read as
+  // literal text and could drop a job a plain "&" title_filter query should match.
+  const entityInTitleXml = [
+    '<rss><channel>',
+    '<item>',
+    '  <title>R&amp;D Engineer at Acme</title>',
+    '  <link>https://startup.jobs/r-and-d-engineer-acme-10260832</link>',
+    '</item>',
+    '</channel></rss>',
+  ].join('\n');
+  const entityTitleJobs = parseStartupJobsFeed(entityInTitleXml);
+  if (entityTitleJobs[0]?.title === 'R&D Engineer' && entityTitleJobs[0]?.company === 'Acme') {
+    pass('parseStartupJobsFeed decodes an entity-encoded "&amp;" in the title, not just the company');
   } else {
-    fail(`row 0 description = ${JSON.stringify(jobs[0]?.description)}`);
+    fail(`entity-in-title row = ${JSON.stringify(entityTitleJobs[0])}`);
+  }
+  // The end-to-end claim (#2921): the decoded title has to survive the
+  // user's own title_filter, not just look right in isolation. An
+  // undecoded "R&amp;D Engineer" would fail a positive "r&d" keyword match
+  // and the posting would be silently dropped before it ever reaches
+  // pipeline.md — scan.mjs's buildTitleFilter lowercases and substring-matches.
+  const keepsRnD = buildTitleFilter({ positive: ['r&d'], negative: [] });
+  if (keepsRnD(entityTitleJobs[0]?.title)) {
+    pass('the decoded title survives a positive "r&d" title_filter keyword match');
+  } else {
+    fail(`decoded title ${JSON.stringify(entityTitleJobs[0]?.title)} was dropped by positive "r&d"`);
+  }
+
+  // The feed sometimes glues a German "bei" preposition onto the company
+  // name (source data, not a parsing artifact). Left in, "bei PROLOGA" would
+  // silently bypass a data/blacklist.md row for "PROLOGA" and company-based
+  // dedup against the same employer's own ATS.
+  const beiPrefixXml = [
+    '<rss><channel>',
+    '<item>',
+    '  <title>Quality Assurance Engineer (m/w/d) - remote DE at bei PROLOGA</title>',
+    '  <link>https://startup.jobs/qa-engineer-prologa-10260833</link>',
+    '</item>',
+    '</channel></rss>',
+  ].join('\n');
+  const beiJobs = parseStartupJobsFeed(beiPrefixXml);
+  if (beiJobs[0]?.company === 'PROLOGA') {
+    pass('parseStartupJobsFeed strips a leading "bei " from the company so blacklist/dedup matching sees the plain name');
+  } else {
+    fail(`bei-prefix company = ${JSON.stringify(beiJobs[0]?.company)}`);
+  }
+
+  // description: the <description> is a one-sentence teaser plus the
+  // location line, not the JD. Carried as `description`, content_filter would
+  // drop every posting whose teaser lacks a required keyword (an empty
+  // description passes), so the provider sets none.
+  if (jobs.every((j) => !('description' in j))) {
+    pass('parseStartupJobsFeed sets no job.description from the <description> teaser');
+  } else {
+    fail(`descriptions = ${JSON.stringify(jobs.map((j) => j.description))}`);
   }
 
   const descriptionXml = [
@@ -139,7 +189,7 @@ try {
     '<item>',
     '  <title>Backend Engineer at Gamma</title>',
     '  <link>https://startup.jobs/backend-engineer-gamma-10260827</link>',
-    '  <description>&lt;p&gt;We sponsor &lt;strong&gt;visas&lt;/strong&gt; for this role.&lt;/p&gt;',
+    '  <description>&lt;p&gt;Run &lt;strong&gt;Kubernetes&lt;/strong&gt; clusters; we offer visa sponsorship.&lt;/p&gt;',
     '',
     'Berlin, Germany</description>',
     '</item>',
@@ -155,13 +205,19 @@ try {
     '</channel></rss>',
   ].join('\n');
   const descJobs = parseStartupJobsFeed(descriptionXml);
-  if (descJobs[0]?.description === 'We sponsor visas for this role. Berlin, Germany' && descJobs[0]?.location === 'Berlin, Germany') {
-    pass('parseStartupJobsFeed strips markup from job.description and still reads the location from the last line');
+  // A teaser that names a stack keyword and visa sponsorship still yields no
+  // description, while the location keeps coming from its last line and the
+  // teaser reaches visa_filter as plain-text visaText.
+  if (
+    descJobs[0] && !('description' in descJobs[0]) && descJobs[0].location === 'Berlin, Germany' &&
+    descJobs[0].visaText === 'Run Kubernetes clusters; we offer visa sponsorship. Berlin, Germany'
+  ) {
+    pass('a keyword-bearing teaser sets no job.description, carries plain-text visaText, and still yields the location');
   } else {
     fail(`markup row = ${JSON.stringify(descJobs[0])}`);
   }
-  if (descJobs.length === 3 && descJobs.slice(1).every((j) => !('description' in j) && j.location === '')) {
-    pass('an item with no (or an empty) <description> is kept, without a description field');
+  if (descJobs.length === 3 && descJobs.slice(1).every((j) => !('description' in j) && !('visaText' in j) && j.location === '')) {
+    pass('an item with no (or an empty) <description> is kept, without description or visaText');
   } else {
     fail(`description-less rows = ${JSON.stringify(descJobs.slice(1))}`);
   }
@@ -244,15 +300,12 @@ try {
     fail(`CDATA-with-item-text feed returned ${JSON.stringify(cdataJobs)}`);
   }
   // The embedded "</item>" text must not end the item block early either —
-  // description and location (both of which live AFTER that embedded text
-  // in source order) have to survive intact, not just the company.
-  if (
-    cdataJobs[0]?.description === 'Experience with elements and closing tags in RSS feeds. Remote, Canada' &&
-    cdataJobs[0]?.location === 'Remote, Canada'
-  ) {
-    pass('a CDATA-embedded "</item>" does not truncate the item block — description and location both survive intact');
+  // the location (which lives AFTER that embedded text in source order) has
+  // to survive intact, not just the company.
+  if (cdataJobs[0]?.location === 'Remote, Canada') {
+    pass('a CDATA-embedded "</item>" does not truncate the item block — the location after it survives intact');
   } else {
-    fail(`CDATA-with-item-text description/location = ${JSON.stringify([cdataJobs[0]?.description, cdataJobs[0]?.location])}`);
+    fail(`CDATA-with-item-text location = ${JSON.stringify(cdataJobs[0]?.location)}`);
   }
 
   // A non-startup.jobs link in <link> is dropped, never trusted as the job URL.
