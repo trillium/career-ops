@@ -29,6 +29,11 @@ import { beadIndex, frameBulletIds, loadSidecar } from './payload-beads.mjs';
 import { readStore } from './resume-beads.mjs';
 import { FAIL_LABEL, NOTE_MARK, FIX_NOTE, checkBead, fixBead, checkManifest, roleOfRef, roleOfSection } from './bead-typecheck.mjs';
 
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node bead-tree.mjs <resume-bead-id> [payload.json] [--no-sync]\n\n  --help  Show this help');
+  process.exit(0);
+}
+
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 const PAYLOAD_ONLY = 'bound in payload, not in résumé bead';

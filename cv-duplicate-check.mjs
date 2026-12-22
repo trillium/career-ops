@@ -52,6 +52,11 @@ import { existsSync, readFileSync } from 'fs';
 import { basename, extname, resolve } from 'path';
 import { isMainModule } from './lib/is-main-module.mjs';
 
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node cv-duplicate-check.mjs <payload.json|cv.md> [--min-overlap=0.55] [--json] [--summary] [--strict]\n\n  --help  Show this help');
+  process.exit(0);
+}
+
 /**
  * Words that carry no topical signal. Removing them before comparison keeps a
  * pair of unrelated bullets from looking similar merely because both are

@@ -19,8 +19,13 @@
  */
 
 import { writeFileSync } from 'fs';
-import { fileURLToPath } from 'url';
 import { classifyBead, readStore } from './resume-beads.mjs';
+import { isMainModule } from './lib/is-main-module.mjs';
+
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node beads-list.mjs [options]\n\n  --help  Show this help');
+  process.exit(0);
+}
 
 const ALL_STORES = ['resume_bullets', 'projects', 'employment', 'education', 'career'];
 const MARK = { CONFIRMED: '✅', STALE: '⚠️', UNCONFIRMED: '❌' };
@@ -129,4 +134,4 @@ function main(argv) {
 }
 
 // exitCode, not process.exit(): exiting immediately truncates large piped stdout.
-if (process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = main(process.argv.slice(2));
+if (isMainModule(import.meta.url)) process.exitCode = main(process.argv.slice(2));

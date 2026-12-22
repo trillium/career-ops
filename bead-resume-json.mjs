@@ -17,6 +17,11 @@ import { fileURLToPath } from 'url';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { toPayload } from './resume-data-to-payload.mjs';
 
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node bead-resume-json.mjs <resume-id> [--raw]\n\n  --help  Show this help');
+  process.exit(0);
+}
+
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const DATA_PY = join(ROOT, 'local', 'resume-beads', 'resume-data.py');
 const PY = process.env.RESUME_PY || join(homedir(), '.pyenv/shims/python3');

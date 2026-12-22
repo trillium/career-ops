@@ -8,6 +8,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hostname } from 'node:os';
+import { isMainModule } from './lib/is-main-module.mjs';
+
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node data-sync.mjs <pull|push>\n\n  --help  Show this help');
+  process.exit(0);
+}
 
 const repoRoot = dirname(fileURLToPath(import.meta.url));
 
@@ -40,7 +46,7 @@ export function sync(mode, cwd, message) {
   throw new Error('usage: node data-sync.mjs pull|push [--message "text"]');
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   const [mode] = process.argv.slice(2);
   const mi = process.argv.indexOf('--message');
   try {

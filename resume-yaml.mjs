@@ -25,12 +25,17 @@
 import { execFileSync } from 'child_process';
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
-import * as yaml from 'js-yaml';
+import { loadYaml } from './lib/yaml-document.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { frameBulletIds, sidecarPath, summaryTextOf } from './payload-beads.mjs';
 import { resolveLive } from './lavish-live.mjs';
 import { checkBead } from './bead-typecheck.mjs';
 import { typecheckResume } from './bead-tree.mjs';
+
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node resume-yaml.mjs <export|apply> ...\n\n  --help  Show this help');
+  process.exit(0);
+}
 
 const norm = (s) => String(s ?? '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
 const run = (store, args) => execFileSync(store, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).trim();
@@ -80,7 +85,7 @@ export function exportYaml(payloadPath, resumeId) {
 /** Pure: the YAML text + current state -> list of actions. */
 export function planChanges(yamlText, { payload, side, idx, resumeBead }) {
   let doc;
-  try { doc = yaml.load(yamlText); } catch (e) { return { error: `YAML does not parse: ${e.message}` }; }
+  try { doc = loadYaml(yamlText); } catch (e) { return { error: `YAML does not parse: ${e.message}` }; }
   if (!doc || typeof doc !== 'object' || !Array.isArray(doc.experience)) return { error: 'expected a mapping with an "experience:" list' };
   const actions = [];
   const errors = [];
@@ -165,7 +170,7 @@ function applyAll(actions, { idx, resumeBead, resumeId }) {
       const hit = idx.get(a.bead);
       const d = String(hit.bead.description || '');
       if (/^\s*careerSummary:/.test(d)) {
-        const doc = yaml.load(d);
+        const doc = loadYaml(d);
         const item = doc.careerSummary.find((i) => /^experience$/i.test(String(i?.title ?? '').trim()));
         item.text = a.text;
         run(hit.store, ['update', a.bead, '-d', yaml.dump(doc, { lineWidth: -1 })]);
