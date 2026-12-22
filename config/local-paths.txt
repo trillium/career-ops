@@ -1,0 +1,2 @@
+# This fork's own files, never overwritten by update-system.mjs (see fork/README.md).
+fork/

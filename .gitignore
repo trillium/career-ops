@@ -258,3 +258,10 @@ documents/*
 # PII (e.g. cv/jane-doe-master-cv.pdf). #1723
 data/intake-state.json
 data/agent-inbox.md
+
+# This fork tracks its own local-paths declaration (see fork/README.md).
+!config/local-paths.txt
+# Fixture tracker for the fork-owned pipeline board tests (synthetic rows, no personal data).
+!fork/fixtures/root/data/applications.md
+# The pipeline board written by fork/glimmervoid-board.mjs (the data root is this checkout by default).
+boards/
