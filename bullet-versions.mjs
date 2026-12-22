@@ -190,6 +190,50 @@ export function setLiked(side, ref, id, on = true) {
   return line;
 }
 
+/**
+ * A MongoDB-style update, so choices said aloud ("I like v3 on line 2") can be
+ * posted as one JSON blob. `line` is the line's number as the page shows it
+ * (0 = summary), or its ref. Forms (one blob, or an array of them):
+ *   { "line": 2, "$set": { "v3": "liked", "v5": "passed", "v1": "kept", "v2": "unkept" } }
+ *   { "line": 2, "$addToSet": { "liked": ["v3"], "kept": ["v1"] }, "$pull": { "liked": ["v4"] } }
+ * liked = still in the running; kept = the pick (also liked); passed = neither;
+ * unkept = drop the pick, keep the like.
+ */
+export function applyUpdate(side, blob) {
+  const list = Array.isArray(blob) ? blob : [blob];
+  const touched = [];
+  for (const u of list) {
+    const ln = u?.line;
+    const line = typeof ln === 'number' || /^\d+$/.test(String(ln)) ? side.lines[+ln]
+      : side.lines.find((l) => l.ref === ln || (String(ln).toLowerCase() === 'summary' && l.ref === 'summary'));
+    if (!line) throw new Error(`no line ${JSON.stringify(ln)} (0 to ${side.lines.length - 1}, or a ref)`);
+    const ref = line.ref;
+    const vid = (x) => { const id = /^v?\d+$/i.test(String(x)) ? `v${String(x).replace(/^v/i, '')}` : String(x); if (!line.versions.some((v) => v.id === id)) throw new Error(`line ${side.lines.indexOf(line)}: no version ${x}`); return id; };
+    for (const [k, state] of Object.entries(u.$set || {})) {
+      const id = vid(k);
+      if (state === 'liked') setLiked(side, ref, id, true);
+      else if (state === 'kept') { setLiked(side, ref, id, true); setAccepted(side, ref, id, true); }
+      else if (state === 'unkept') setAccepted(side, ref, id, false);
+      else if (state === 'passed' || state === 'none' || state === null) { setLiked(side, ref, id, false); setAccepted(side, ref, id, false); }
+      else throw new Error(`unknown state ${JSON.stringify(state)} (liked, kept, unkept, passed)`);
+    }
+    for (const [op, on] of [['$addToSet', true], ['$push', true], ['$pull', false]]) {
+      for (const [field, ids] of Object.entries(u[op] || {})) {
+        for (const x of [].concat(ids)) {
+          const id = vid(x);
+          if (field === 'liked') setLiked(side, ref, id, on);
+          else if (field === 'kept' || field === 'accepted') { if (on) setLiked(side, ref, id, true); setAccepted(side, ref, id, on); }
+          else throw new Error(`unknown field ${field} (liked, kept)`);
+        }
+      }
+    }
+    touched.push(side.lines.indexOf(line));
+  }
+  side.last_update = { lines: touched, at: now() };
+  side.updated = now();
+  return touched;
+}
+
 export function addOwn(side, ref, text, { pick = 'accept' } = {}) {
   const line = lineOf(side, ref);
   const t = String(text || '').trim();
@@ -328,7 +372,7 @@ details{font-size:14px;color:var(--mute);margin:2px 0 8px}details ul{margin:4px 
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px;width:100%;align-content:start;overflow:auto}
 .cc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:12px}.cc.k{border-color:var(--acc);background:var(--accbg)}.cc .text{font-size:20px;line-height:1.4;flex:1}
 .cc .row{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--mute)}.cc .row .sp{flex:1}
-.note{color:var(--mute);font-size:14px;margin:6px 0}
+.note{color:var(--mute);font-size:14px;margin:6px 0}.vid{font-weight:700;color:var(--ink);font-size:15px}.lid{font-weight:700;color:var(--ink);margin-right:6px}.cc .vid{font-size:18px}
 mark{background:var(--warnbg);color:var(--warn);padding:0 3px;border-radius:3px}
 .own{display:flex;gap:8px;width:100%;max-width:980px;margin-top:16px}.own textarea{flex:1;font:inherit;min-height:42px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
 .keys{font-size:12px;color:var(--mute);text-align:center;margin-top:8px}kbd{border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:11px}
@@ -350,24 +394,24 @@ async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'content-
 async function toggleLike(id){const l=L();const on=!liked(l).includes(id);if(await post('/api/like',{ref:l.ref,id,on})){l.liked=liked(l).filter(x=>x!==id);if(on)l.liked.push(id);draw()}return on}
 async function toggleKeep(id){const l=L();const on=!kept(l).includes(id);if(await post('/api/accept',{ref:l.ref,id,on})){l.accepted=kept(l).filter(x=>x!==id);if(on)l.accepted.push(id);draw()}}
 function go(i){st.line=(i+S.lines.length)%S.lines.length;st.v=0;st.page=0;st.mode='cards';location.hash=st.line;draw()}
-function chips(){$('#chips').innerHTML=S.lines.map((l,i)=>'<button class="chip'+(i===st.line?' cur':'')+(liked(l).length?' has-like':'')+(kept(l).length?' has-keep':'')+'" data-go="'+i+'">'+(l.ref==='summary'?'Summary':i)+'</button>').join('');
- $('#kept').textContent=S.lines.filter(l=>kept(l).length).length+' of '+S.lines.length+' lines kept · line '+(st.line+1)+' of '+S.lines.length}
+function chips(){$('#chips').innerHTML=S.lines.map((l,i)=>'<button class="chip'+(i===st.line?' cur':'')+(liked(l).length?' has-like':'')+(kept(l).length?' has-keep':'')+'" data-go="'+i+'">'+(l.ref==='summary'?'0 Summary':i)+'</button>').join('');
+ $('#kept').textContent=S.lines.filter(l=>kept(l).length).length+' of '+S.lines.length+' lines kept · on line '+st.line+' (0 to '+(S.lines.length-1)+')'}
 function ctx(l){const c=(l.claims||[]).map(c=>'<li><span class="basis'+(c.basis==='cv.md'?' ok':'')+'">'+(c.basis==='cv.md'?'in cv.md':esc(c.basis))+'</span>'+esc(c.text)+(c.q?' <span class="q">'+esc(c.q)+'</span>':'')+'</li>').join('');
- return '<div class="ctx"><button data-line="-1" title="Previous line (K)">‹ Line</button><div class="w"><div class="where">'+esc(l.where)+'</div><div class="now"><span class="lbl">On the résumé now</span>'+mk(l.source)+'</div>'+(c?'<details><summary>Facts this line leans on</summary><ul>'+c+'</ul></details>':'')+'</div><button data-line="1" title="Next line (J)">Line ›</button></div>'
+ return '<div class="ctx"><button data-line="-1" title="Previous line (K)">‹ Line</button><div class="w"><div class="where"><span class="lid">Line '+st.line+(l.ref==='summary'?' · Summary':'')+'</span> '+esc(l.where)+'</div><div class="now"><span class="lbl">On the résumé now</span>'+mk(l.source)+'</div>'+(c?'<details><summary>Facts this line leans on</summary><ul>'+c+'</ul></details>':'')+'</div><button data-line="1" title="Next line (J)">Line ›</button></div>'
  +'<div class="tabs"><button data-mode="cards" class="'+(st.mode==='cards'?'sel':'')+'">Cards ('+l.versions.length+')</button><button data-mode="compare" class="'+(st.mode==='compare'?'sel':'')+'">Compare liked ('+liked(l).length+')</button></div>'}
 function cards(l){if(!l.versions.length)return '<div class="stage"><p class="note">No versions yet for this line.</p></div>';
  st.v=Math.max(0,Math.min(st.v,l.versions.length));
  if(st.v===l.versions.length)return '<div class="stage"><div class="big"><div class="text">That\\'s all '+l.versions.length+' versions. You liked '+liked(l).length+'.</div><div class="ctl"><button data-mode="compare">Compare liked</button><button data-v="0">Start over</button><button data-line="1">Next line ›</button></div></div>'+own(l)+'</div>';
  const v=l.versions[st.v];const on=liked(l).includes(v.id);
  const dots=l.versions.map((x,i)=>'<span class="dot'+(i===st.v?' cur':'')+(kept(l).includes(x.id)?' k':liked(l).includes(x.id)?' l':'')+'" data-v="'+i+'"></span>').join('');
- return '<div class="stage"><div class="big'+(on?' liked':'')+'"><div class="cardmeta"><span class="angle">'+esc(v.angle)+'</span><span>'+(st.v+1)+' of '+l.versions.length+'</span><span>'+v.text.length+' chars</span>'+(kept(l).includes(v.id)?'<span style="color:var(--acc)">kept</span>':'')+'</div><div class="text">'+mk(v.text)+'</div></div>'
+ return '<div class="stage"><div class="big'+(on?' liked':'')+'"><div class="cardmeta"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span>'+(st.v+1)+' of '+l.versions.length+'</span><span>'+v.text.length+' chars</span>'+(kept(l).includes(v.id)?'<span style="color:var(--acc)">kept</span>':'')+'</div><div class="text">'+mk(v.text)+'</div></div>'
  +'<div class="ctl"><button data-v="'+(st.v-1)+'"'+(st.v?'':' disabled')+'>← Back</button><button data-pass>Pass →</button><button data-like="'+v.id+'" class="'+(on?'on':'')+'">'+(on?'♥ Liked':'♡ Like')+'</button></div><div class="dots">'+dots+'</div>'
  +'<div class="keys"><kbd>L</kbd> like · <kbd>→</kbd> pass · <kbd>←</kbd> back · <kbd>C</kbd> compare · <kbd>J</kbd>/<kbd>K</kbd> next/previous line · <kbd>F</kbd> full screen · <kbd>H</kbd> fold header</div>'+own(l)+'</div>'}
 function own(l){return '<form class="own" data-own="'+esc(l.ref)+'"><textarea placeholder="Or write your own wording. It joins your liked cards."></textarea><button>Add mine</button></form>'}
 function compare(l){const ids=liked(l);if(!ids.length)return '<div class="stage"><p class="note">Nothing liked on this line yet. Go through the cards and Like the ones worth a second look.</p><button data-mode="cards">Back to cards</button></div>';
  const pages=Math.ceil(ids.length/4);st.page=Math.min(st.page,pages-1);const shown=ids.slice(st.page*4,st.page*4+4).map(id=>l.versions.find(v=>v.id===id)).filter(Boolean);
  return '<p class="note">'+ids.length+' liked. Drop the ones you don\\'t want, Keep the one to use.'+(pages>1?' Showing '+(st.page*4+1)+' to '+(st.page*4+shown.length)+'. <button data-page="-1">‹</button> <button data-page="1">›</button>':'')+'</p><div class="grid">'+shown.map(v=>{const k=kept(l).includes(v.id);
-  return '<div class="cc'+(k?' k':'')+'"><div class="text">'+mk(v.text)+'</div><div class="row"><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span><button data-drop="'+v.id+'">Drop</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button></div></div>'}).join('')+'</div>'}
+  return '<div class="cc'+(k?' k':'')+'"><div class="text">'+mk(v.text)+'</div><div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span><button data-drop="'+v.id+'">Drop</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button></div></div>'}).join('')+'</div>'}
 function draw(){const l=L();chips();$('#app').innerHTML=ctx(l)+(st.mode==='compare'?compare(l):cards(l))}
 document.addEventListener('click',async e=>{const t=e.target.closest('button,.dot');if(!t)return;const d=t.dataset;
  if(d.go!==undefined)return go(+d.go);if(d.line)return go(st.line+ +d.line);if(d.mode){st.mode=d.mode;return draw()}
@@ -384,6 +428,10 @@ document.addEventListener('keydown',e=>{if(e.target.closest&&e.target.closest('t
  if(k==='f')fs();else if(k==='h')fold();else if(k==='j')go(st.line+1);else if(k==='k')go(st.line-1);else if(k==='c'){st.mode=st.mode==='compare'?'cards':'compare';draw()}
  else if(st.mode==='cards'&&k==='arrowright'){st.v=Math.min(st.v+1,l.versions.length);draw()}else if(st.mode==='cards'&&k==='arrowleft'){st.v=Math.max(0,st.v-1);draw()}
  else if(st.mode==='cards'&&k==='l'&&l.versions[st.v]){toggleLike(l.versions[st.v].id).then(on=>{if(on){st.v++;draw()}})}});
+let seen=S.updated;
+setInterval(async()=>{try{const r=await fetch('/api/raw');if(!r.ok)return;const n=await r.json();if(n.updated===seen)return;seen=n.updated;
+ const jump=n.last_update&&n.last_update.at!==(S.last_update&&S.last_update.at)?n.last_update.lines.at(-1):null;Object.assign(S,n);
+ if(jump!==null&&jump!==undefined&&jump!==st.line){st.line=jump;st.v=0;st.page=0;location.hash=jump}draw()}catch(e){}},1500);
 draw();
 </script></body></html>
 `;
@@ -476,7 +524,7 @@ function serve(payloadPath, argv) {
       if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/?'))) return send(200, 'text/html; charset=utf-8', renderCards(loadSidecar(payloadPath)));
       if (req.method === 'GET' && req.url === '/api/raw') return send(200, 'application/json', JSON.stringify(loadSidecar(payloadPath)));
       if (req.method === 'GET' && req.url === '/api/state') return send(200, 'application/json', JSON.stringify(compact(loadSidecar(payloadPath), { full: true })));
-      if (req.method === 'POST' && ['/api/accept', '/api/like', '/api/own'].includes(req.url)) {
+      if (req.method === 'POST' && ['/api/accept', '/api/like', '/api/own', '/api/update'].includes(req.url)) {
         let raw = '';
         req.on('data', (c) => { raw += c; if (raw.length > 1e5) req.destroy(); });
         req.on('end', () => {
@@ -485,6 +533,7 @@ function serve(payloadPath, argv) {
             const s = loadSidecar(payloadPath);
             if (req.url === '/api/accept') setAccepted(s, b.ref, b.id, b.on !== false);
             else if (req.url === '/api/like') setLiked(s, b.ref, b.id, b.on !== false);
+            else if (req.url === '/api/update') { const lines = applyUpdate(s, b); writeJsonAtomic(sc, s); scheduleSync(); return send(200, 'application/json', JSON.stringify(compact(s, { full: false }).lines.filter((_, i) => lines.includes(i)).map((l) => ({ line: s.lines.findIndex((x) => x.ref === l.ref), lk: l.lk || [], kept: l.acc.map((a) => a.id) })))); }
             else addOwn(s, b.ref, b.text, { pick: 'like' });
             writeJsonAtomic(sc, s);
             scheduleSync();
@@ -591,6 +640,13 @@ function selfTest() {
   assert(side.lines[0].liked.length === 2 && !side.lines[0].accepted.includes('v4'), 'likes are separate from picks');
   const cards = renderCards(side);
   assert(cards.includes('requestFullscreen') && cards.includes('Fold header') && cards.includes('id="unfold"') && !/\bscore|\brank|\bbest\b|recommend/i.test(cards.replace(/<style[\s\S]*?<\/style>/, '')), 'cards page: full screen, fold, never ranks');
+  const side2 = emptySidecar('/x/p.json'); initSidecar(side2, payload); addBlob(side2, { lines: { 'experience[0].bullets[1]': { versions: [{ angle: 'short', text: 'X' }, { angle: 'short', text: 'Y' }] } } });
+  applyUpdate(side2, { line: 2, $set: { v1: 'kept', '2': 'liked' } });
+  assert(side2.lines[2].accepted.join() === 'v1' && [...side2.lines[2].liked].sort().join() === 'v1,v2', 'update $set');
+  applyUpdate(side2, [{ line: 'experience[0].bullets[1]', $pull: { liked: ['v2'] } }, { line: 2, $set: { v1: 'unkept' } }]);
+  assert(side2.lines[2].accepted.length === 0 && side2.lines[2].liked.join() === 'v1', 'update $pull and unkept');
+  threw = false; try { applyUpdate(side2, { line: 2, $set: { v9: 'liked' } }); } catch { threw = true; }
+  assert(threw, 'update refuses unknown version');
   const c = compact(side);
   assert(c.total === 3 && c.picked === 1, 'compact counts');
   assert(beadBody(side, 'f').includes('PICKED'), 'bead body lists picks');
