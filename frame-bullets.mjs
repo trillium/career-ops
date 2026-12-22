@@ -18,6 +18,11 @@ import { join, resolve } from 'path';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { beadIndex, frameBulletIds, loadSidecar } from './payload-beads.mjs';
 
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node frame-bullets.mjs <payload.json> [--dry-run]\n\n  --help  Show this help');
+  process.exit(0);
+}
+
 export function planSeed(payload, side, idx) {
   const plans = [];
   (payload.experience || []).forEach((entry, i) => {

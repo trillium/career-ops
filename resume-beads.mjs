@@ -64,6 +64,11 @@ import { basename, join, resolve } from 'path';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { extractFromPayload } from './cv-duplicate-check.mjs';
 
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node resume-beads.mjs <payload.json> [--summary|--json] [--strict]\n\n  --help  Show this help');
+  process.exit(0);
+}
+
 const CONFIRM_PREFIX = 'confirmed:';
 const STORE_BIN = join(homedir(), '.local', 'bin');
 

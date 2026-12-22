@@ -34,6 +34,12 @@ import { basename, dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { buildModel } from './build-bead-resume.mjs';
 import { classifyBead, readStore, loadCorpus, mapPayload } from './resume-beads.mjs';
+import { isMainModule } from './lib/is-main-module.mjs';
+
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node lavish-resume.mjs [options]\n\n  --help  Show this help');
+  process.exit(0);
+}
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const DATA_PY = join(ROOT, 'local', 'resume-beads', 'resume-data.py');
@@ -327,6 +333,6 @@ async function main(argv) {
   return 0;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

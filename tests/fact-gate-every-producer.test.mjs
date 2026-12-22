@@ -55,6 +55,7 @@ test('every mode that builds or writes a CV runs the fact gate', () => {
 // document, each with the reason.
 const NOT_CANDIDATE_DOCUMENTS = new Map([
   ['archive-posting.mjs', 'archives a job posting the candidate is reading, not a document they send'],
+  ['build-bead-resume.mjs', 'prints the candidate\'s own confirmed bead store verbatim and marks unconfirmed items as a draft; it composes no text for cv.md to be checked against'],
   ['img-to-pdf.mjs', 'converts images the user supplies, and writes no text of its own'],
   ['install-latex-engine.mjs', 'installs tectonic; it renders nothing'],
   ['test-all.mjs', 'the test runner'],

@@ -18,6 +18,11 @@
 import { readFileSync } from 'fs';
 import { isMainModule } from './lib/is-main-module.mjs';
 
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node resume-data-to-payload.mjs <resume-data.json>\n\n  --help  Show this help');
+  process.exit(0);
+}
+
 /** Split on commas that are not inside parentheses. */
 function splitTop(s) {
   const out = [];

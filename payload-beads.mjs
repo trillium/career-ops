@@ -32,10 +32,15 @@
  *   node payload-beads.mjs pull   <payload.json> <ref>    copy bead text into payload
  */
 
-import * as yaml from 'js-yaml';
+import { loadYaml } from './lib/yaml-document.mjs';
 import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { classifyBead, loadCorpus, mapPayload, readStore } from './resume-beads.mjs';
+
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node payload-beads.mjs <bind|status|pull> <payload.json> [ref]\n\n  --help  Show this help');
+  process.exit(0);
+}
 
 export const STORES = ['resume_bullets', 'projects', 'employment', 'education', 'career'];
 
@@ -105,7 +110,7 @@ export function summaryTextOf(desc) {
   if (!d) return null;
   if (!/^careerSummary:/.test(d)) return isPlainProse(d) ? d : null;
   try {
-    const items = yaml.load(d)?.careerSummary;
+    const items = loadYaml(d)?.careerSummary;
     const hit = Array.isArray(items) ? items.find((i) => /^experience$/i.test(String(i?.title ?? '').trim())) : null;
     const t = hit?.text ? String(hit.text).replace(/\s+/g, ' ').trim() : '';
     return t || null;
@@ -405,7 +410,7 @@ if (isMainModule(import.meta.url)) {
  */
 export function withHeaderBead(payload, bead) {
   let h;
-  try { h = yaml.load(bead?.description ?? '')?.header; } catch { return payload; }
+  try { h = loadYaml(bead?.description ?? '')?.header; } catch { return payload; }
   if (!h || typeof h !== 'object') return payload;
   const c = { ...(payload.candidate ?? {}) };
   if (h.name) c.name = h.name;
