@@ -204,7 +204,14 @@ ${rows}
 
 // ── payload mode: the PDF's own HTML, annotated ─────────────────────────────
 
-export const unescapeHtml = (s) => s.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'");
+const ENTITIES = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&#039;': "'" };
+// Tags are stripped to a fixed point so "<<b>b>" cannot leave a tag behind, and
+// entities are decoded in one pass so "&amp;lt;" becomes "&lt;", not "<".
+export const unescapeHtml = (s) => {
+  let t = String(s);
+  for (let prev = null; prev !== t;) { prev = t; t = t.replace(/<[^>]*>/g, ''); }
+  return t.replace(/&(?:amp|lt|gt|quot|#0?39);/g, (m) => ENTITIES[m]);
+};
 export const norm = (s) => unescapeHtml(String(s)).replace(/\*\*/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
 export const PAYLOAD_CSS = `
 <style id="lavish-overlay">
