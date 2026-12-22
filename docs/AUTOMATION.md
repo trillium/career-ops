@@ -250,7 +250,12 @@ so this piece runs `claude -p` (or your CLI's headless equivalent, see
    the script allows exactly what that takes: the read-only scripts the mode
    runs (`followup-cadence.mjs`, `funnel-velocity.mjs`,
    `rejection-latency.mjs`, `company-history.mjs`) and a write to that one
-   draft file, with the data root passed through `--add-dir`. It also runs
+   draft file, with the data root passed through `--add-dir`. A Bash allow
+   rule matches a command from its first word, so
+   `CAREER_OPS_ROOT=... node followup-cadence.mjs` is denied: the script
+   exports `CAREER_OPS_ROOT` for every command the agent runs, and the
+   prompt tells it to run each script as plain `node <script>.mjs [flags]`
+   from the checkout. It also runs
    in `dontAsk` mode, so an `acceptEdits` or `auto` default in your own
    settings doesn't widen that, and it denies `set-status.mjs`,
    `followup-seed.mjs` and file edits under `data/`, even where your own

@@ -6,6 +6,11 @@
  * left no drafts behind. The script must grant exactly those calls, and must
  * not grant the scripts that record a follow-up as sent.
  *
+ * Those rules match the command text from its first word, so a run that put
+ * the data root in front (`CAREER_OPS_ROOT=... node followup-cadence.mjs`)
+ * was denied and computed the dashboard by hand. The script must hand the
+ * agent the data root through its environment instead.
+ *
  * Run: node test-all.mjs --only followup-sweep-permissions
  */
 
@@ -44,31 +49,44 @@ if (zshProbe.error?.code === 'ENOENT') {
     ].join('\n'));
     writeFileSync(join(dir, 'config', 'profile.yml'), 'follow_ups:\n  enabled: true\n');
 
-    // The stub records its argv one per line and writes no draft, so the
-    // sweep's macOS notification never fires.
+    // The stub records its argv one per line and the CAREER_OPS_ROOT it
+    // inherited, and writes no draft, so the sweep's macOS notification never
+    // fires.
     const bin = join(dir, 'bin');
     mkdirSync(bin);
     const argvFile = join(dir, 'claude-argv');
-    writeFileSync(join(bin, 'claude'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argvFile}'\nexit 0\n`);
+    const rootFile = join(dir, 'claude-root');
+    writeFileSync(join(bin, 'claude'), [
+      '#!/bin/sh',
+      `printf '%s\\n' "$@" > '${argvFile}'`,
+      `printf '%s' "\${CAREER_OPS_ROOT-unset}" > '${rootFile}'`,
+      'exit 0',
+      '',
+    ].join('\n'));
     chmodSync(join(bin, 'claude'), 0o755);
 
     const sweep = join(ROOT, 'scripts', 'followup-sweep.sh');
     const dayBefore = localDate();
+    // The data root comes from CAREER_OPS_DATA_DIR, the other name
+    // path-resolver.mjs reads, so CAREER_OPS_ROOT reaches the stub only if
+    // the sweep sets it.
+    const env = {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      // zsh reads $ZDOTDIR/.zshenv even when it runs a script. Pointing it at the
+      // temp dir keeps the user's own ~/.zshenv out: one that prepends a folder
+      // holding the real claude (~/.local/bin) shadowed the stub, and the test
+      // ran a real headless session until the 30 s timeout killed it.
+      ZDOTDIR: dir,
+      CAREER_OPS_DATA_DIR: dir,
+      CAREER_OPS_TRACKER: join(dir, 'data', 'applications.md'),
+      CAREER_OPS_FOLLOWUPS: join(dir, 'data', 'follow-ups.md'),
+      CAREER_OPS_PROFILE: join(dir, 'config', 'profile.yml'),
+    };
+    delete env.CAREER_OPS_ROOT;
     const result = spawnSync('zsh', [sweep], {
       cwd: ROOT,
-      env: {
-        ...process.env,
-        PATH: `${bin}:${process.env.PATH}`,
-        // zsh reads $ZDOTDIR/.zshenv even when it runs a script. Pointing it at the
-        // temp dir keeps the user's own ~/.zshenv out: one that prepends a folder
-        // holding the real claude (~/.local/bin) shadowed the stub, and the test
-        // ran a real headless session until the 30 s timeout killed it.
-        ZDOTDIR: dir,
-        CAREER_OPS_ROOT: dir,
-        CAREER_OPS_TRACKER: join(dir, 'data', 'applications.md'),
-        CAREER_OPS_FOLLOWUPS: join(dir, 'data', 'follow-ups.md'),
-        CAREER_OPS_PROFILE: join(dir, 'config', 'profile.yml'),
-      },
+      env,
       encoding: 'utf8',
       timeout: 30000,
     });
@@ -131,6 +149,10 @@ if (zshProbe.error?.code === 'ENOENT') {
       ];
       if (same(denied, expectedDenied)) pass('--disallowedTools blocks recording a follow-up and editing the data folder');
       else fail(`--disallowedTools ${JSON.stringify(denied)} != ${JSON.stringify(expectedDenied)}`);
+
+      const inherited = existsSync(rootFile) ? readFileSync(rootFile, 'utf8') : 'not recorded';
+      if (inherited === dir) pass('claude inherits CAREER_OPS_ROOT set to the data root, so a bare `node followup-cadence.mjs` reads it');
+      else fail(`claude saw CAREER_OPS_ROOT=${inherited}, expected the data root ${dir}`);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

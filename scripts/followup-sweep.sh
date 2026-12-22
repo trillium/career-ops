@@ -48,7 +48,16 @@ case "$enabled_status" in
     ;;
 esac
 
-PROMPT="Run the career-ops 'followup' mode (modes/followup.md) against $ROOT/data/applications.md and $ROOT/data/follow-ups.md. Run node followup-cadence.mjs, and for every overdue/urgent entry generate the follow-up email/LinkedIn draft per the mode's framework (voice-dna.md guardrails apply). Write the full dashboard plus every generated draft to $DRAFT_FILE as markdown. Do NOT send, submit, or record anything as sent -- draft-only, for the user to review later. If there is nothing overdue/urgent, write a one-line note to that file saying so instead."
+# A Bash allow rule matches the command text from its first word, so
+# `CAREER_OPS_ROOT=... node followup-cadence.mjs`, or the same command after
+# `export ... &&`, is not `node followup-cadence.mjs *` and dontAsk denies it.
+# Told where the data lives, the agent tends to point the scripts at it that
+# way and then computes the dashboard by hand. So the root goes in the
+# environment every command inherits, and the prompt names the one command
+# shape the allow rules below accept.
+export CAREER_OPS_ROOT="$ROOT"
+
+PROMPT="Run the career-ops 'followup' mode (modes/followup.md) for the data in $ROOT. This run is unattended, so the only shell commands approved are node followup-cadence.mjs, node funnel-velocity.mjs, node rejection-latency.mjs and node company-history.mjs, each with any flags. Run them from $REPO in exactly that form, with nothing before node (no cd, export or VAR=value) and nothing after the arguments (no pipe, redirect, && or ;): the approval matches only that form. CAREER_OPS_ROOT is already set to $ROOT in your environment, so these scripts read that data without being told; read files with the Read tool. Run node followup-cadence.mjs, and for every overdue/urgent entry generate the follow-up email/LinkedIn draft per the mode's framework (voice-dna.md guardrails apply). Write the full dashboard plus every generated draft to $DRAFT_FILE as markdown. Do NOT send, submit, or record anything as sent -- draft-only, for the user to review later. If there is nothing overdue/urgent, write a one-line note to that file saying so instead."
 
 # Headless claude -p denies any tool call that would need approval, so grant
 # exactly what the sweep needs: the read-only scripts modes/followup.md runs,
