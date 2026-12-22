@@ -25,6 +25,11 @@
  * `experience[i].bullets[j]`, so a line here, its bead binding and its approval
  * state all share one name.
  *
+ * Card keys: each card wears a key from a swappable key set (lib/hat-keys.mjs by
+ * default: Cursorless's own hat shape ids, spoken forms and SVGs, read from the
+ * checkout at --cursorless). Shapes render as inline SVG; a spoken name works
+ * anywhere a v-number does.
+ *
  * Hats: when the allocate-hats IIFE bundle (Cursorless's real hat allocator,
  * vendored; default ~/code/allocate-hats/dist/allocate-hats.iife.js) is
  * present, `serve` puts Cursorless hats on the words of the cards on screen so
@@ -50,7 +55,7 @@
  *   node bullet-versions.mjs unaccept <payload.json> <ref> <id>
  *   node bullet-versions.mjs own    <payload.json> <ref> <text> add the human's own wording, accepted
  *   node bullet-versions.mjs render <payload.json> [--out=file.html]
- *   node bullet-versions.mjs serve  <payload.json> [--port=4390] [--host=127.0.0.1] [--sync] [--hats=path/to/allocate-hats.iife.js] [--shapes=cursorless/resources/images/hats]
+ *   node bullet-versions.mjs serve  <payload.json> [--port=4390] [--host=127.0.0.1] [--sync] [--hats=path/to/allocate-hats.iife.js] [--cursorless=~/code/cursorless] [--keys=other-keyset.mjs]
  *   node bullet-versions.mjs sync   <payload.json> [--store=brain]
  *   node bullet-versions.mjs apply  <payload.json> <ref>        write the single accepted text into the payload (keeps a .bak)
  *   node bullet-versions.mjs --self-test
@@ -68,25 +73,12 @@ import { createServer } from 'http';
 import { homedir } from 'os';
 import { basename, join, resolve } from 'path';
 import { isMainModule } from './lib/is-main-module.mjs';
+import { loadKeys as loadCursorlessKeys } from './lib/hat-keys.mjs';
 
 export const ANGLES = [
   'outcome-first', 'problem-first', 'user-first', 'scale-first', 'how-first',
   'story-hook', 'short', 'plain-english', 'jd-keywords', 'yours',
 ];
-
-/** Cursorless hat shape names, as spoken. Card i of a line wears SHAPES[i]. */
-export const SHAPES = ['bolt', 'curve', 'fox', 'frame', 'play', 'wing', 'hole', 'ex', 'cross', 'eye'];
-const SHAPE_FILES = { cross: 'crosshairs' };
-
-/** Read the Cursorless hat SVGs from a checkout, recoloured to currentColor. Missing files are skipped. */
-export function loadShapeSvgs(dir) {
-  const out = {};
-  for (const name of SHAPES) {
-    const f = join(dir, `${SHAPE_FILES[name] || name}.svg`);
-    if (existsSync(f)) out[name] = readFileSync(f, 'utf8').replace(/fill="#[0-9a-fA-F]{3,8}"/g, 'fill="currentColor"').replace(/stroke="#[0-9a-fA-F]{3,8}"/g, 'stroke="currentColor"').replace(/<\?xml[^>]*>/, '').trim();
-  }
-  return out;
-}
 
 export const sidecarPath = (payloadPath) => payloadPath.replace(/\.json$/, '') + '.versions.json';
 
@@ -221,7 +213,7 @@ export function setLiked(side, ref, id, on = true) {
  * wears ("bolt", "curve" ...). { "line": 2, "shape": "bolt" } (or "focus")
  * highlights that card on the open page without changing any choice.
  */
-export function applyUpdate(side, blob) {
+export function applyUpdate(side, blob, { keys = [] } = {}) {
   const list = Array.isArray(blob) ? blob : [blob];
   const touched = [];
   for (const u of list) {
@@ -230,7 +222,7 @@ export function applyUpdate(side, blob) {
       : side.lines.find((l) => l.ref === ln || (String(ln).toLowerCase() === 'summary' && l.ref === 'summary'));
     if (!line) throw new Error(`no line ${JSON.stringify(ln)} (0 to ${side.lines.length - 1}, or a ref)`);
     const ref = line.ref;
-    const vid = (x) => { const si = SHAPES.indexOf(String(x).toLowerCase()); if (si >= 0) { if (!line.versions[si]) throw new Error(`line ${side.lines.indexOf(line)}: no card wears ${x}`); return line.versions[si].id; } const id = /^v?\d+$/i.test(String(x)) ? `v${String(x).replace(/^v/i, '')}` : String(x); if (!line.versions.some((v) => v.id === id)) throw new Error(`line ${side.lines.indexOf(line)}: no version ${x}`); return id; };
+    const vid = (x) => { const word = String(x).toLowerCase(); const si = keys.findIndex((k) => k.spoken === word || k.id === word); if (si >= 0) { if (!line.versions[si]) throw new Error(`line ${side.lines.indexOf(line)}: no card wears ${x}`); return line.versions[si].id; } const id = /^v?\d+$/i.test(String(x)) ? `v${String(x).replace(/^v/i, '')}` : String(x); if (!line.versions.some((v) => v.id === id)) throw new Error(`line ${side.lines.indexOf(line)}: no version ${x}`); return id; };
     for (const f of [u.shape, u.focus].filter((x) => x != null)) side.focus = { line: side.lines.indexOf(line), id: vid(f), at: now() };
     for (const [k, state] of Object.entries(u.$set || {})) {
       const id = vid(k);
@@ -364,9 +356,9 @@ document.addEventListener('submit',async e=>{e.preventDefault();const f=e.target
  * away to a thin strip. Order is the order versions were written or liked,
  * never a judgment.
  */
-export function renderCards(side, { shapes = {} } = {}) {
+export function renderCards(side, { keys = [] } = {}) {
   const data = JSON.stringify(side).replace(/</g, '\\u003c');
-  const shapeData = JSON.stringify({ names: SHAPES, svg: shapes }).replace(/</g, '\\u003c');
+  const shapeData = JSON.stringify(keys.map((k) => ({ spoken: k.spoken, svg: k.svg }))).replace(/</g, '\\u003c');
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Bullet versions — ${esc(side.payload)}</title>
@@ -428,7 +420,7 @@ function cards(l){if(!l.versions.length)return '<div class="stage"><p class="not
  return '<div class="grid all">'+l.versions.map(v=>{const on=liked(l).includes(v.id),k=kept(l).includes(v.id);
   return '<div class="cc'+(k?' k':on?' l':'')+foc(v.id)+'" data-vcard="'+v.id+'">'+shp(l,v.id)+'<div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span></div><div class="text" data-raw="'+esc(v.text)+'">'+mk(v.text)+'</div><div class="row"><span class="sp"></span><button data-like="'+v.id+'" class="'+(on?'on':'')+'">'+(on?'♥ Liked':'♡ Like')+'</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button></div></div>'}).join('')+'</div>'
  +'<div class="keys"><kbd>1</kbd>–<kbd>9</kbd> like that version · <kbd>C</kbd> compare liked · <kbd>J</kbd>/<kbd>K</kbd> next/previous line · <kbd>F</kbd> full screen · <kbd>H</kbd> fold header</div>'+own(l)}
-function shp(l,id){const i=l.versions.findIndex(v=>v.id===id);const n=SH.names[i];if(!n)return '';return '<span class="shape" title="Say: '+n+'">'+(SH.svg[n]||'')+'<span>'+n+'</span></span>'}
+function shp(l,id){const k=SH[l.versions.findIndex(v=>v.id===id)];if(!k)return '';return '<span class="shape" title="Say: '+esc(k.spoken)+'">'+k.svg+'<span>'+esc(k.spoken)+'</span></span>'}
 function foc(id){return S.focus&&S.focus.line===st.line&&S.focus.id===id?' focus':''}
 function own(l){return '<form class="own" data-own="'+esc(l.ref)+'"><textarea placeholder="Or write your own wording. It joins your liked cards."></textarea><button>Add mine</button></form>'}
 function compare(l){const ids=liked(l);if(!ids.length)return '<div class="stage"><p class="note">Nothing liked on this line yet. Go through the cards and Like the ones worth a second look.</p><button data-mode="cards">Back to cards</button></div>';
@@ -543,7 +535,9 @@ function serve(payloadPath, argv) {
   const port = +flag(argv, 'port', 4390);
   const host = flag(argv, 'host', '127.0.0.1');
   const doSync = flag(argv, 'sync', false);
-  const shapes = loadShapeSvgs(resolve(String(flag(argv, 'shapes', process.env.BULLET_VERSIONS_SHAPES || join(homedir(), 'code', 'cursorless', 'resources', 'images', 'hats')))));
+  const keysMod = flag(argv, 'keys', null);
+  let keys = [];
+  const keysReady = (keysMod ? import(resolve(String(keysMod))).then((m) => m.loadKeys({ root: flag(argv, 'cursorless', undefined) })) : Promise.resolve(loadCursorlessKeys({ root: flag(argv, 'cursorless', undefined) || undefined }))).then((k) => { keys = k; }).catch((e) => console.error(`keys: ${e.message}`));
   const hatsLib = resolve(String(flag(argv, 'hats', process.env.BULLET_VERSIONS_HATS || join(homedir(), 'code', 'allocate-hats', 'dist', 'allocate-hats.iife.js'))));
   const sc = sidecarPath(payloadPath);
   let syncTimer = null;
@@ -557,7 +551,7 @@ function serve(payloadPath, argv) {
   const server = createServer((req, res) => {
     const send = (code, type, body) => { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
     try {
-      if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/?'))) return send(200, 'text/html; charset=utf-8', renderCards(loadSidecar(payloadPath), { shapes }));
+      if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/?'))) return send(200, 'text/html; charset=utf-8', renderCards(loadSidecar(payloadPath), { keys }));
       if (req.method === 'GET' && req.url === '/vendor/allocate-hats.js') return existsSync(hatsLib) ? send(200, 'text/javascript; charset=utf-8', readFileSync(hatsLib)) : send(404, 'text/plain', 'no allocate-hats bundle');
       if (req.method === 'GET' && req.url === '/api/raw') return send(200, 'application/json', JSON.stringify(loadSidecar(payloadPath)));
       if (req.method === 'GET' && req.url === '/api/state') return send(200, 'application/json', JSON.stringify(compact(loadSidecar(payloadPath), { full: true })));
@@ -570,7 +564,7 @@ function serve(payloadPath, argv) {
             const s = loadSidecar(payloadPath);
             if (req.url === '/api/accept') setAccepted(s, b.ref, b.id, b.on !== false);
             else if (req.url === '/api/like') setLiked(s, b.ref, b.id, b.on !== false);
-            else if (req.url === '/api/update') { const lines = applyUpdate(s, b); writeJsonAtomic(sc, s); scheduleSync(); return send(200, 'application/json', JSON.stringify(compact(s, { full: false }).lines.filter((_, i) => lines.includes(i)).map((l) => ({ line: s.lines.findIndex((x) => x.ref === l.ref), lk: l.lk || [], kept: l.acc.map((a) => a.id) })))); }
+            else if (req.url === '/api/update') { const lines = applyUpdate(s, b, { keys }); writeJsonAtomic(sc, s); scheduleSync(); return send(200, 'application/json', JSON.stringify(compact(s, { full: false }).lines.filter((_, i) => lines.includes(i)).map((l) => ({ line: s.lines.findIndex((x) => x.ref === l.ref), lk: l.lk || [], kept: l.acc.map((a) => a.id) })))); }
             else addOwn(s, b.ref, b.text, { pick: 'like' });
             writeJsonAtomic(sc, s);
             scheduleSync();
@@ -684,9 +678,10 @@ function selfTest() {
   assert(side2.lines[2].accepted.length === 0 && side2.lines[2].liked.join() === 'v1', 'update $pull and unkept');
   threw = false; try { applyUpdate(side2, { line: 2, $set: { v9: 'liked' } }); } catch { threw = true; }
   assert(threw, 'update refuses unknown version');
-  applyUpdate(side2, { line: 2, shape: 'curve', $set: { bolt: 'kept' } });
+  const testKeys = [{ id: 'bolt', spoken: 'bolt', svg: '<svg></svg>' }, { id: 'crosshairs', spoken: 'cross', svg: '<svg></svg>' }];
+  applyUpdate(side2, { line: 2, shape: 'cross', $set: { bolt: 'kept' } }, { keys: testKeys });
   assert(side2.focus.id === 'v2' && side2.lines[2].accepted.join() === 'v1', 'shapes name cards');
-  assert(renderCards(side2, { shapes: { bolt: '<svg></svg>' } }).includes('"bolt"'), 'shapes reach the page');
+  assert(renderCards(side2, { keys: testKeys }).includes('"spoken":"cross"') && !/<img/i.test(renderCards(side2, { keys: testKeys })), 'keys reach the page as inline SVG');
   const c = compact(side);
   assert(c.total === 3 && c.picked === 1, 'compact counts');
   assert(beadBody(side, 'f').includes('PICKED'), 'bead body lists picks');
