@@ -25,6 +25,11 @@
  * `experience[i].bullets[j]`, so a line here, its bead binding and its approval
  * state all share one name.
  *
+ * Hats: when the allocate-hats IIFE bundle (Cursorless's real hat allocator,
+ * vendored; default ~/code/allocate-hats/dist/allocate-hats.iife.js) is
+ * present, `serve` puts Cursorless hats on the words of the cards on screen so
+ * a word can be named aloud ("blue air"). Without it the page works the same.
+ *
  * Beads: `sync` keeps one review bead per payload (default store `brain`,
  * labels project:career-ops + bullet-review) whose description lists every line
  * with its pick, so the work can be picked up from Beads without this file. The
@@ -45,7 +50,7 @@
  *   node bullet-versions.mjs unaccept <payload.json> <ref> <id>
  *   node bullet-versions.mjs own    <payload.json> <ref> <text> add the human's own wording, accepted
  *   node bullet-versions.mjs render <payload.json> [--out=file.html]
- *   node bullet-versions.mjs serve  <payload.json> [--port=4390] [--host=127.0.0.1] [--sync]
+ *   node bullet-versions.mjs serve  <payload.json> [--port=4390] [--host=127.0.0.1] [--sync] [--hats=path/to/allocate-hats.iife.js] [--shapes=cursorless/resources/images/hats]
  *   node bullet-versions.mjs sync   <payload.json> [--store=brain]
  *   node bullet-versions.mjs apply  <payload.json> <ref>        write the single accepted text into the payload (keeps a .bak)
  *   node bullet-versions.mjs --self-test
@@ -68,6 +73,20 @@ export const ANGLES = [
   'outcome-first', 'problem-first', 'user-first', 'scale-first', 'how-first',
   'story-hook', 'short', 'plain-english', 'jd-keywords', 'yours',
 ];
+
+/** Cursorless hat shape names, as spoken. Card i of a line wears SHAPES[i]. */
+export const SHAPES = ['bolt', 'curve', 'fox', 'frame', 'play', 'wing', 'hole', 'ex', 'cross', 'eye'];
+const SHAPE_FILES = { cross: 'crosshairs' };
+
+/** Read the Cursorless hat SVGs from a checkout, recoloured to currentColor. Missing files are skipped. */
+export function loadShapeSvgs(dir) {
+  const out = {};
+  for (const name of SHAPES) {
+    const f = join(dir, `${SHAPE_FILES[name] || name}.svg`);
+    if (existsSync(f)) out[name] = readFileSync(f, 'utf8').replace(/fill="#[0-9a-fA-F]{3,8}"/g, 'fill="currentColor"').replace(/stroke="#[0-9a-fA-F]{3,8}"/g, 'stroke="currentColor"').replace(/<\?xml[^>]*>/, '').trim();
+  }
+  return out;
+}
 
 export const sidecarPath = (payloadPath) => payloadPath.replace(/\.json$/, '') + '.versions.json';
 
@@ -198,6 +217,9 @@ export function setLiked(side, ref, id, on = true) {
  *   { "line": 2, "$addToSet": { "liked": ["v3"], "kept": ["v1"] }, "$pull": { "liked": ["v4"] } }
  * liked = still in the running; kept = the pick (also liked); passed = neither;
  * unkept = drop the pick, keep the like.
+ * A version can be named by id ("v3", "3") or by the Cursorless shape its card
+ * wears ("bolt", "curve" ...). { "line": 2, "shape": "bolt" } (or "focus")
+ * highlights that card on the open page without changing any choice.
  */
 export function applyUpdate(side, blob) {
   const list = Array.isArray(blob) ? blob : [blob];
@@ -208,7 +230,8 @@ export function applyUpdate(side, blob) {
       : side.lines.find((l) => l.ref === ln || (String(ln).toLowerCase() === 'summary' && l.ref === 'summary'));
     if (!line) throw new Error(`no line ${JSON.stringify(ln)} (0 to ${side.lines.length - 1}, or a ref)`);
     const ref = line.ref;
-    const vid = (x) => { const id = /^v?\d+$/i.test(String(x)) ? `v${String(x).replace(/^v/i, '')}` : String(x); if (!line.versions.some((v) => v.id === id)) throw new Error(`line ${side.lines.indexOf(line)}: no version ${x}`); return id; };
+    const vid = (x) => { const si = SHAPES.indexOf(String(x).toLowerCase()); if (si >= 0) { if (!line.versions[si]) throw new Error(`line ${side.lines.indexOf(line)}: no card wears ${x}`); return line.versions[si].id; } const id = /^v?\d+$/i.test(String(x)) ? `v${String(x).replace(/^v/i, '')}` : String(x); if (!line.versions.some((v) => v.id === id)) throw new Error(`line ${side.lines.indexOf(line)}: no version ${x}`); return id; };
+    for (const f of [u.shape, u.focus].filter((x) => x != null)) side.focus = { line: side.lines.indexOf(line), id: vid(f), at: now() };
     for (const [k, state] of Object.entries(u.$set || {})) {
       const id = vid(k);
       if (state === 'liked') setLiked(side, ref, id, true);
@@ -341,8 +364,9 @@ document.addEventListener('submit',async e=>{e.preventDefault();const f=e.target
  * away to a thin strip. Order is the order versions were written or liked,
  * never a judgment.
  */
-export function renderCards(side) {
+export function renderCards(side, { shapes = {} } = {}) {
   const data = JSON.stringify(side).replace(/</g, '\\u003c');
+  const shapeData = JSON.stringify({ names: SHAPES, svg: shapes }).replace(/</g, '\\u003c');
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Bullet versions — ${esc(side.payload)}</title>
@@ -370,20 +394,21 @@ details{font-size:14px;color:var(--mute);margin:2px 0 8px}details ul{margin:4px 
 .ctl{display:flex;gap:10px;margin-top:18px;align-items:center}.ctl button{font-size:16px;padding:10px 22px}
 .dots{display:flex;gap:6px;margin-top:14px}.dot{width:12px;height:12px;border-radius:50%;border:1px solid var(--mute);cursor:pointer}.dot.cur{outline:2px solid var(--ink);outline-offset:2px}.dot.l{background:var(--like);border-color:var(--like)}.dot.k{background:var(--acc);border-color:var(--acc)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px;width:100%;align-content:start;overflow:auto}
-.cc.l{border-color:var(--like);background:var(--likebg)}.grid.all{grid-template-columns:repeat(auto-fill,minmax(340px,1fr));flex:1}.grid.all .cc .text{font-size:18px}.cc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:12px}.cc.k{border-color:var(--acc);background:var(--accbg)}.cc .text{font-size:20px;line-height:1.4;flex:1}
+.cc.l{border-color:var(--like);background:var(--likebg)}.cc{position:relative}.shape{position:absolute;top:8px;right:12px;display:flex;flex-direction:column;align-items:center;color:var(--ink);font-size:11px;line-height:1.1}.shape svg{width:34px;height:26px}.cc .row:first-child{padding-right:56px}.cc.focus{outline:4px solid var(--ink);outline-offset:3px}.grid.all{grid-template-columns:repeat(auto-fill,minmax(340px,1fr));flex:1}.grid.all .cc .text{font-size:18px}.cc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:12px}.cc.k{border-color:var(--acc);background:var(--accbg)}.cc .text{font-size:20px;line-height:1.4;flex:1}
 .cc .row{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--mute)}.cc .row .sp{flex:1}
-.note{color:var(--mute);font-size:14px;margin:6px 0}.vid{font-weight:700;color:var(--ink);font-size:15px}.lid{font-weight:800;color:var(--ink);margin-right:8px;font-size:26px;vertical-align:middle}.cc .vid{font-size:18px}
+.note{color:var(--mute);font-size:14px;margin:6px 0}.hat{position:relative}.hat::before{content:'';position:absolute;left:50%;top:-.22em;width:.42em;height:.2em;border-radius:50%;transform:translateX(-50%);background:var(--hc)}body.hats .cc .text{line-height:1.85}.hat[data-c=gray]{--hc:#8a8a8a}.hat[data-c=blue]{--hc:#3b7ff0}.hat[data-c=green]{--hc:#26a24a}.hat[data-c=red]{--hc:#e0393e}.hat[data-c=pink]{--hc:#ec6fb9}.hat[data-c=yellow]{--hc:#e2b900}.hat[data-c=purple]{--hc:#9457e0}.hat[data-c=black]{--hc:#111}.hat[data-c=white]{--hc:#fff}.hat[data-c=white]::before,.hat[data-c=black]::before{box-shadow:0 0 0 1px #888}.vid{font-weight:700;color:var(--ink);font-size:15px}.lid{font-weight:800;color:var(--ink);margin-right:8px;font-size:26px;vertical-align:middle}.cc .vid{font-size:18px}
 mark{background:var(--warnbg);color:var(--warn);padding:0 3px;border-radius:3px}
 .own{display:flex;gap:8px;width:100%;max-width:980px;margin-top:16px}.own textarea{flex:1;font:inherit;min-height:42px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
 .keys{font-size:12px;color:var(--mute);text-align:center;margin-top:8px}kbd{border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:11px}
 </style></head><body>
 <header><div class="full"><h1>Bullet versions</h1><span class="meta">${esc(side.payload)}${side.review_bead ? ` · bead ${esc(side.review_bead)}` : ''}</span></div>
 <span class="meta"><span id="kept"></span></span><div class="chips full" id="chips"></div>
-<div class="tools"><button id="fold" title="Fold the header (H)">Fold header</button><button id="fs" title="Full screen (F)">Full screen</button></div></header>
+<div class="tools"><button id="fold" title="Fold the header (H)">Fold header</button><button id="hats" title="Cursorless hats on card words (T)">Hats</button><button id="fs" title="Full screen (F)">Full screen</button></div></header>
 <button id="unfold" class="float" title="Show the header (H)">☰ Header</button>
 <main id="app"></main>
+<script src="/vendor/allocate-hats.js"></script>
 <script>
-const S=${data};
+const S=${data};const SH=${shapeData};
 const st={line:Math.max(0,Math.min(S.lines.length-1,+(location.hash.slice(1))||0)),v:0,mode:'cards',page:0};
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -401,14 +426,27 @@ function ctx(l){const c=(l.claims||[]).map(c=>'<li><span class="basis'+(c.basis=
  +'<div class="tabs"><button data-mode="cards" class="'+(st.mode==='cards'?'sel':'')+'">All versions ('+l.versions.length+')</button><button data-mode="compare" class="'+(st.mode==='compare'?'sel':'')+'">Compare liked ('+liked(l).length+')</button></div>'}
 function cards(l){if(!l.versions.length)return '<div class="stage"><p class="note">No versions yet for this line.</p></div>';
  return '<div class="grid all">'+l.versions.map(v=>{const on=liked(l).includes(v.id),k=kept(l).includes(v.id);
-  return '<div class="cc'+(k?' k':on?' l':'')+'"><div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span></div><div class="text">'+mk(v.text)+'</div><div class="row"><span class="sp"></span><button data-like="'+v.id+'" class="'+(on?'on':'')+'">'+(on?'♥ Liked':'♡ Like')+'</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button></div></div>'}).join('')+'</div>'
+  return '<div class="cc'+(k?' k':on?' l':'')+foc(v.id)+'" data-vcard="'+v.id+'">'+shp(l,v.id)+'<div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span></div><div class="text" data-raw="'+esc(v.text)+'">'+mk(v.text)+'</div><div class="row"><span class="sp"></span><button data-like="'+v.id+'" class="'+(on?'on':'')+'">'+(on?'♥ Liked':'♡ Like')+'</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button></div></div>'}).join('')+'</div>'
  +'<div class="keys"><kbd>1</kbd>–<kbd>9</kbd> like that version · <kbd>C</kbd> compare liked · <kbd>J</kbd>/<kbd>K</kbd> next/previous line · <kbd>F</kbd> full screen · <kbd>H</kbd> fold header</div>'+own(l)}
+function shp(l,id){const i=l.versions.findIndex(v=>v.id===id);const n=SH.names[i];if(!n)return '';return '<span class="shape" title="Say: '+n+'">'+(SH.svg[n]||'')+'<span>'+n+'</span></span>'}
+function foc(id){return S.focus&&S.focus.line===st.line&&S.focus.id===id?' focus':''}
 function own(l){return '<form class="own" data-own="'+esc(l.ref)+'"><textarea placeholder="Or write your own wording. It joins your liked cards."></textarea><button>Add mine</button></form>'}
 function compare(l){const ids=liked(l);if(!ids.length)return '<div class="stage"><p class="note">Nothing liked on this line yet. Go through the cards and Like the ones worth a second look.</p><button data-mode="cards">Back to cards</button></div>';
  const pages=Math.ceil(ids.length/4);st.page=Math.min(st.page,pages-1);const shown=ids.slice(st.page*4,st.page*4+4).map(id=>l.versions.find(v=>v.id===id)).filter(Boolean);
  return '<p class="note">'+ids.length+' liked. Drop the ones you don\\'t want, Keep the one to use.'+(pages>1?' Showing '+(st.page*4+1)+' to '+(st.page*4+shown.length)+'. <button data-page="-1">‹</button> <button data-page="1">›</button>':'')+'</p><div class="grid">'+shown.map(v=>{const k=kept(l).includes(v.id);
-  return '<div class="cc'+(k?' k':'')+'"><div class="text">'+mk(v.text)+'</div><div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span><button data-drop="'+v.id+'">Drop</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button></div></div>'}).join('')+'</div>'}
-function draw(){const l=L();chips();$('#app').innerHTML=ctx(l)+(st.mode==='compare'?compare(l):cards(l))}
+  return '<div class="cc'+(k?' k':'')+foc(v.id)+'" data-vcard="'+v.id+'">'+shp(l,v.id)+'<div class="text" data-raw="'+esc(v.text)+'">'+mk(v.text)+'</div><div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span><button data-drop="'+v.id+'">Drop</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button></div></div>'}).join('')+'</div>'}
+function draw0(){const l=L();chips();$('#app').innerHTML=ctx(l)+(st.mode==='compare'?compare(l):cards(l))}
+const HATS=typeof globalThis.allocateHats==='function';let hatsOn=HATS&&localStorage.bvHats!=='off';let prevHats=null;
+const TOK=/[\\p{L}\\p{N}]+|[^\\s\\p{L}\\p{N}]/gu;
+function hatify(){document.body.classList.toggle('hats',hatsOn);const b=$('#hats');if(b){b.style.display=HATS?'':'none';b.textContent=hatsOn?'Hats on':'Hats off'}
+ if(!hatsOn||!HATS)return;const els=[...document.querySelectorAll('.cc .text')];const tokens=[],where=[];
+ els.forEach((el,line)=>{const raw=el.dataset.raw;if(raw==null)return;let m;TOK.lastIndex=0;while((m=TOK.exec(raw))){if(m[0]==='N'&&raw.slice(m.index-1,m.index+2)==='[N]')continue;tokens.push({text:m[0],position:{line,character:m.index}});where.push({el,start:m.index,text:m[0]})}});
+ if(!tokens.length)return;let hats;try{hats=globalThis.allocateHats({tokens,cursorPosition:{line:0,character:0},oldAssignments:prevHats||undefined,stability:'balanced'})}catch(e){console.warn(e);return}prevHats=hats;
+ const per=new Map();hats.forEach(h=>{const w=where[h.tokenIdx];if(!per.has(w.el))per.set(w.el,[]);per.get(w.el).push({pos:w.start+h.charIdx,c:h.styleName.split('-')[0]})});
+ for(const el of els){const raw=el.dataset.raw;if(raw==null)continue;const hs=(per.get(el)||[]).sort((a,b)=>a.pos-b.pos);let out='',i=0;
+  for(const h of hs){out+=raw.slice(i,h.pos);const ch=[...raw.slice(h.pos)][0];out+='\\u0001'+h.c+'\\u0002'+ch+'\\u0003';i=h.pos+ch.length}out+=raw.slice(i);
+  el.innerHTML=mk(out).replace(/\\u0001([a-z]+)\\u0002([\\s\\S]*?)\\u0003/g,(_,c,ch)=>'<span class="hat" data-c="'+c+'">'+ch+'</span>')}}
+function draw(){draw0();hatify();const f=document.querySelector('.cc.focus');if(f&&f.scrollIntoView)f.scrollIntoView({block:'nearest',behavior:'smooth'})}
 document.addEventListener('click',async e=>{const t=e.target.closest('button,.dot');if(!t)return;const d=t.dataset;
  if(d.go!==undefined)return go(+d.go);if(d.line)return go(st.line+ +d.line);if(d.mode){st.mode=d.mode;return draw()}
  if(d.v!==undefined){st.v=+d.v;return draw()}if(d.pass!==undefined){st.v++;return draw()}
@@ -418,15 +456,15 @@ document.addEventListener('submit',async e=>{e.preventDefault();const f=e.target
  if(await post('/api/own',{ref:f.dataset.own,text:t})){const r=await fetch('/api/raw');const n=await r.json();Object.assign(S,n);st.mode='compare';draw()}});
 function fs(){if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen().catch(()=>{})}
 function fold(){document.body.classList.toggle('folded');localStorage.bvFold=document.body.classList.contains('folded')?'1':''}
-$('#fs').onclick=fs;$('#fold').onclick=fold;$('#unfold').onclick=fold;if(localStorage.bvFold)document.body.classList.add('folded');
+$('#fs').onclick=fs;$('#hats').onclick=()=>{hatsOn=!hatsOn;localStorage.bvHats=hatsOn?'on':'off';draw()};$('#fold').onclick=fold;$('#unfold').onclick=fold;if(localStorage.bvFold)document.body.classList.add('folded');
 document.addEventListener('fullscreenchange',()=>{$('#fs').textContent=document.fullscreenElement?'Exit full screen':'Full screen'});
 document.addEventListener('keydown',e=>{if(e.target.closest&&e.target.closest('textarea,input'))return;const l=L();const k=e.key.toLowerCase();
- if(k==='f')fs();else if(k==='h')fold();else if(k==='j')go(st.line+1);else if(k==='k')go(st.line-1);else if(k==='c'){st.mode=st.mode==='compare'?'cards':'compare';draw()}
+ if(k==='t'&&HATS){hatsOn=!hatsOn;localStorage.bvHats=hatsOn?'on':'off';draw()}else if(k==='f')fs();else if(k==='h')fold();else if(k==='j')go(st.line+1);else if(k==='k')go(st.line-1);else if(k==='c'){st.mode=st.mode==='compare'?'cards':'compare';draw()}
  else if(/^[1-9]$/.test(k)){const v=l.versions.find(x=>x.id==='v'+k);if(v)toggleLike(v.id)}
  else if(k==='arrowright')go(st.line+1);else if(k==='arrowleft')go(st.line-1);});
 let seen=S.updated;
 setInterval(async()=>{try{const r=await fetch('/api/raw');if(!r.ok)return;const n=await r.json();if(n.updated===seen)return;seen=n.updated;
- const jump=n.last_update&&n.last_update.at!==(S.last_update&&S.last_update.at)?n.last_update.lines.at(-1):null;Object.assign(S,n);
+ const jump=n.focus&&n.focus.at!==(S.focus&&S.focus.at)?n.focus.line:n.last_update&&n.last_update.at!==(S.last_update&&S.last_update.at)?n.last_update.lines.at(-1):null;Object.assign(S,n);
  if(jump!==null&&jump!==undefined&&jump!==st.line){st.line=jump;st.v=0;st.page=0;location.hash=jump}draw()}catch(e){}},1500);
 draw();
 </script></body></html>
@@ -505,6 +543,8 @@ function serve(payloadPath, argv) {
   const port = +flag(argv, 'port', 4390);
   const host = flag(argv, 'host', '127.0.0.1');
   const doSync = flag(argv, 'sync', false);
+  const shapes = loadShapeSvgs(resolve(String(flag(argv, 'shapes', process.env.BULLET_VERSIONS_SHAPES || join(homedir(), 'code', 'cursorless', 'resources', 'images', 'hats')))));
+  const hatsLib = resolve(String(flag(argv, 'hats', process.env.BULLET_VERSIONS_HATS || join(homedir(), 'code', 'allocate-hats', 'dist', 'allocate-hats.iife.js'))));
   const sc = sidecarPath(payloadPath);
   let syncTimer = null;
   const scheduleSync = () => {
@@ -517,7 +557,8 @@ function serve(payloadPath, argv) {
   const server = createServer((req, res) => {
     const send = (code, type, body) => { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
     try {
-      if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/?'))) return send(200, 'text/html; charset=utf-8', renderCards(loadSidecar(payloadPath)));
+      if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/?'))) return send(200, 'text/html; charset=utf-8', renderCards(loadSidecar(payloadPath), { shapes }));
+      if (req.method === 'GET' && req.url === '/vendor/allocate-hats.js') return existsSync(hatsLib) ? send(200, 'text/javascript; charset=utf-8', readFileSync(hatsLib)) : send(404, 'text/plain', 'no allocate-hats bundle');
       if (req.method === 'GET' && req.url === '/api/raw') return send(200, 'application/json', JSON.stringify(loadSidecar(payloadPath)));
       if (req.method === 'GET' && req.url === '/api/state') return send(200, 'application/json', JSON.stringify(compact(loadSidecar(payloadPath), { full: true })));
       if (req.method === 'POST' && ['/api/accept', '/api/like', '/api/own', '/api/update'].includes(req.url)) {
@@ -541,7 +582,7 @@ function serve(payloadPath, argv) {
       return send(404, 'text/plain', 'not found');
     } catch (e) { return send(500, 'text/plain', e.message); }
   });
-  server.listen(port, host, () => console.log(`bullet versions: http://${host}:${port}/  (${sc})`));
+  server.listen(port, host, () => console.log(`bullet versions: http://${host}:${port}/  (${sc})${existsSync(hatsLib) ? `  hats: ${hatsLib}` : '  hats: off (no allocate-hats bundle)'}`));
 }
 
 function main(argv) {
@@ -643,6 +684,9 @@ function selfTest() {
   assert(side2.lines[2].accepted.length === 0 && side2.lines[2].liked.join() === 'v1', 'update $pull and unkept');
   threw = false; try { applyUpdate(side2, { line: 2, $set: { v9: 'liked' } }); } catch { threw = true; }
   assert(threw, 'update refuses unknown version');
+  applyUpdate(side2, { line: 2, shape: 'curve', $set: { bolt: 'kept' } });
+  assert(side2.focus.id === 'v2' && side2.lines[2].accepted.join() === 'v1', 'shapes name cards');
+  assert(renderCards(side2, { shapes: { bolt: '<svg></svg>' } }).includes('"bolt"'), 'shapes reach the page');
   const c = compact(side);
   assert(c.total === 3 && c.picked === 1, 'compact counts');
   assert(beadBody(side, 'f').includes('PICKED'), 'bead body lists picks');
