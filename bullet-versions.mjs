@@ -180,7 +180,17 @@ export function setAccepted(side, ref, id, on = true) {
   return line;
 }
 
-export function addOwn(side, ref, text) {
+/** Liked = still in the running. A narrowing set, separate from the final pick. */
+export function setLiked(side, ref, id, on = true) {
+  const line = lineOf(side, ref);
+  if (!line.versions.some((v) => v.id === id)) throw new Error(`${ref}: no version ${id}`);
+  line.liked = (line.liked || []).filter((x) => x !== id);
+  if (on) line.liked.push(id);
+  side.updated = now();
+  return line;
+}
+
+export function addOwn(side, ref, text, { pick = 'accept' } = {}) {
   const line = lineOf(side, ref);
   const t = String(text || '').trim();
   if (!t) throw new Error('empty text');
@@ -189,7 +199,7 @@ export function addOwn(side, ref, text) {
     v = { id: nextId(line), angle: 'yours', text: t, added: now() };
     line.versions.push(v);
   }
-  return setAccepted(side, ref, v.id, true);
+  return pick === 'like' ? setLiked(side, ref, v.id, true) : setAccepted(side, ref, v.id, true);
 }
 
 /** Compact view for an agent: everything needed to continue, nothing decorative. */
@@ -202,6 +212,7 @@ export function compact(side, { full = false } = {}) {
     lines: side.lines.map((l) => {
       const acc = (l.accepted || []).map((id) => l.versions.find((v) => v.id === id)).filter(Boolean);
       const base = { ref: l.ref, src: l.source, n: l.versions.length, acc: acc.map((v) => ({ id: v.id, a: v.angle, t: v.text })) };
+      if (l.liked?.length) base.lk = l.liked;
       if (l.claims?.length) base.claims = l.claims.map((c) => `${c.text} [${c.basis}]${c.q ? ` ? ${c.q}` : ''}`);
       if (l.previous_source) base.drift = true;
       if (full) base.v = l.versions.map((v) => ({ id: v.id, a: v.angle, t: v.text }));
@@ -276,6 +287,104 @@ document.getElementById('picked').textContent=document.querySelectorAll('section
 document.addEventListener('submit',async e=>{e.preventDefault();const f=e.target;const t=f.querySelector('textarea').value.trim();if(!t)return;if(await post('/api/own',{ref:f.dataset.ref,text:t}))location.reload()});
 </script>` : ''}
 </body></html>
+`;
+}
+
+/**
+ * The live page: one line at a time, its versions as flip cards (Like / Pass),
+ * then a compare view that shows up to 4 liked versions side by side to narrow
+ * them down and Keep the one(s) to use. Full screen button; the header folds
+ * away to a thin strip. Order is the order versions were written or liked,
+ * never a judgment.
+ */
+export function renderCards(side) {
+  const data = JSON.stringify(side).replace(/</g, '\\u003c');
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bullet versions — ${esc(side.payload)}</title>
+<style>
+:root{--bg:#faf9f6;--card:#fff;--ink:#1d1d1b;--mute:#6b6a65;--line:#e4e2dc;--acc:#1f6f4a;--accbg:#e8f4ee;--like:#9a3b6a;--likebg:#f8e9f1;--warn:#8a5a00;--warnbg:#fff4d6}
+@media (prefers-color-scheme:dark){:root{--bg:#161615;--card:#1f1f1d;--ink:#ecebe7;--mute:#9b9a94;--line:#33322f;--acc:#6fd3a0;--accbg:#173326;--like:#f19ac4;--likebg:#3a1d2c;--warn:#f0c060;--warnbg:#3a2e10}}
+*{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;display:flex;flex-direction:column}
+button{font:inherit;font-size:14px;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:8px;padding:6px 14px;cursor:pointer}
+button:hover{border-color:var(--mute)}button.on{border-color:var(--like);color:var(--like);background:var(--likebg);font-weight:600}button.kept{border-color:var(--acc);color:var(--acc);background:var(--accbg);font-weight:600}
+header{border-bottom:1px solid var(--line);padding:10px 20px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+header h1{font-size:16px;margin:0}.meta{color:var(--mute);font-size:13px}.chips{display:flex;gap:4px;flex-wrap:wrap;flex:1}
+.chip{min-width:30px;padding:2px 8px;font-size:12px;border-radius:999px}.chip.cur{outline:2px solid var(--ink)}.chip.has-like{border-color:var(--like)}.chip.has-keep{background:var(--accbg);border-color:var(--acc);color:var(--acc)}
+body.folded header .full{display:none}body.folded header{padding:4px 20px}
+.tools{display:flex;gap:6px;margin-left:auto}
+main{flex:1;display:flex;flex-direction:column;max-width:1280px;width:100%;margin:0 auto;padding:14px 24px 20px;min-height:0}
+.ctx{display:flex;gap:10px;align-items:flex-start}.ctx .w{flex:1;min-width:0}.where{font-size:13px;color:var(--mute)}
+.now{color:var(--mute);border-left:3px solid var(--line);padding:2px 12px;margin:4px 0}.lbl{font-size:11px;text-transform:uppercase;letter-spacing:.06em;display:block}
+details{font-size:14px;color:var(--mute);margin:2px 0 8px}details ul{margin:4px 0;padding-left:18px}
+.basis{font-size:11px;padding:1px 6px;border-radius:4px;margin-right:4px;background:var(--warnbg);color:var(--warn)}.basis.ok{background:var(--accbg);color:var(--acc)}.q{font-style:italic}
+.tabs{display:flex;gap:6px;margin:6px 0 10px}.tabs button.sel{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.stage{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;min-height:0}
+.big{width:100%;max-width:980px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:40px 48px;box-shadow:0 2px 10px rgba(0,0,0,.05);min-height:240px;display:flex;flex-direction:column;justify-content:center}
+.big.liked{border-color:var(--like);background:var(--likebg)}.big .text{font-size:26px;line-height:1.4}
+.cardmeta{display:flex;gap:10px;font-size:13px;color:var(--mute);margin-bottom:16px}.angle{border:1px solid var(--line);border-radius:999px;padding:0 10px}
+.ctl{display:flex;gap:10px;margin-top:18px;align-items:center}.ctl button{font-size:16px;padding:10px 22px}
+.dots{display:flex;gap:6px;margin-top:14px}.dot{width:12px;height:12px;border-radius:50%;border:1px solid var(--mute);cursor:pointer}.dot.cur{outline:2px solid var(--ink);outline-offset:2px}.dot.l{background:var(--like);border-color:var(--like)}.dot.k{background:var(--acc);border-color:var(--acc)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px;width:100%;align-content:start;overflow:auto}
+.cc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:12px}.cc.k{border-color:var(--acc);background:var(--accbg)}.cc .text{font-size:20px;line-height:1.4;flex:1}
+.cc .row{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--mute)}.cc .row .sp{flex:1}
+.note{color:var(--mute);font-size:14px;margin:6px 0}
+mark{background:var(--warnbg);color:var(--warn);padding:0 3px;border-radius:3px}
+.own{display:flex;gap:8px;width:100%;max-width:980px;margin-top:16px}.own textarea{flex:1;font:inherit;min-height:42px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+.keys{font-size:12px;color:var(--mute);text-align:center;margin-top:8px}kbd{border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:11px}
+</style></head><body>
+<header><div class="full"><h1>Bullet versions</h1><span class="meta">${esc(side.payload)}${side.review_bead ? ` · bead ${esc(side.review_bead)}` : ''}</span></div>
+<span class="meta"><span id="kept"></span></span><div class="chips full" id="chips"></div>
+<div class="tools"><button id="fold" title="Fold the header (H)">Fold header</button><button id="fs" title="Full screen (F)">Full screen</button></div></header>
+<main id="app"></main>
+<script>
+const S=${data};
+const st={line:Math.max(0,Math.min(S.lines.length-1,+(location.hash.slice(1))||0)),v:0,mode:'cards',page:0};
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const mk=s=>esc(s).replace(/\\[N\\]/g,'<mark title="Unknown number: fill in or drop">[N]</mark>');
+const L=()=>S.lines[st.line];
+const liked=l=>l.liked||[];const kept=l=>l.accepted||[];
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)});if(!r.ok){alert(await r.text());return false}return true}
+async function toggleLike(id){const l=L();const on=!liked(l).includes(id);if(await post('/api/like',{ref:l.ref,id,on})){l.liked=liked(l).filter(x=>x!==id);if(on)l.liked.push(id);draw()}return on}
+async function toggleKeep(id){const l=L();const on=!kept(l).includes(id);if(await post('/api/accept',{ref:l.ref,id,on})){l.accepted=kept(l).filter(x=>x!==id);if(on)l.accepted.push(id);draw()}}
+function go(i){st.line=(i+S.lines.length)%S.lines.length;st.v=0;st.page=0;st.mode='cards';location.hash=st.line;draw()}
+function chips(){$('#chips').innerHTML=S.lines.map((l,i)=>'<button class="chip'+(i===st.line?' cur':'')+(liked(l).length?' has-like':'')+(kept(l).length?' has-keep':'')+'" data-go="'+i+'">'+(l.ref==='summary'?'Summary':i)+'</button>').join('');
+ $('#kept').textContent=S.lines.filter(l=>kept(l).length).length+' of '+S.lines.length+' lines kept · line '+(st.line+1)+' of '+S.lines.length}
+function ctx(l){const c=(l.claims||[]).map(c=>'<li><span class="basis'+(c.basis==='cv.md'?' ok':'')+'">'+(c.basis==='cv.md'?'in cv.md':esc(c.basis))+'</span>'+esc(c.text)+(c.q?' <span class="q">'+esc(c.q)+'</span>':'')+'</li>').join('');
+ return '<div class="ctx"><button data-line="-1" title="Previous line (K)">‹ Line</button><div class="w"><div class="where">'+esc(l.where)+'</div><div class="now"><span class="lbl">On the résumé now</span>'+mk(l.source)+'</div>'+(c?'<details><summary>Facts this line leans on</summary><ul>'+c+'</ul></details>':'')+'</div><button data-line="1" title="Next line (J)">Line ›</button></div>'
+ +'<div class="tabs"><button data-mode="cards" class="'+(st.mode==='cards'?'sel':'')+'">Cards ('+l.versions.length+')</button><button data-mode="compare" class="'+(st.mode==='compare'?'sel':'')+'">Compare liked ('+liked(l).length+')</button></div>'}
+function cards(l){if(!l.versions.length)return '<div class="stage"><p class="note">No versions yet for this line.</p></div>';
+ st.v=Math.max(0,Math.min(st.v,l.versions.length));
+ if(st.v===l.versions.length)return '<div class="stage"><div class="big"><div class="text">That\\'s all '+l.versions.length+' versions. You liked '+liked(l).length+'.</div><div class="ctl"><button data-mode="compare">Compare liked</button><button data-v="0">Start over</button><button data-line="1">Next line ›</button></div></div>'+own(l)+'</div>';
+ const v=l.versions[st.v];const on=liked(l).includes(v.id);
+ const dots=l.versions.map((x,i)=>'<span class="dot'+(i===st.v?' cur':'')+(kept(l).includes(x.id)?' k':liked(l).includes(x.id)?' l':'')+'" data-v="'+i+'"></span>').join('');
+ return '<div class="stage"><div class="big'+(on?' liked':'')+'"><div class="cardmeta"><span class="angle">'+esc(v.angle)+'</span><span>'+(st.v+1)+' of '+l.versions.length+'</span><span>'+v.text.length+' chars</span>'+(kept(l).includes(v.id)?'<span style="color:var(--acc)">kept</span>':'')+'</div><div class="text">'+mk(v.text)+'</div></div>'
+ +'<div class="ctl"><button data-v="'+(st.v-1)+'"'+(st.v?'':' disabled')+'>← Back</button><button data-pass>Pass →</button><button data-like="'+v.id+'" class="'+(on?'on':'')+'">'+(on?'♥ Liked':'♡ Like')+'</button></div><div class="dots">'+dots+'</div>'
+ +'<div class="keys"><kbd>L</kbd> like · <kbd>→</kbd> pass · <kbd>←</kbd> back · <kbd>C</kbd> compare · <kbd>J</kbd>/<kbd>K</kbd> next/previous line · <kbd>F</kbd> full screen · <kbd>H</kbd> fold header</div>'+own(l)+'</div>'}
+function own(l){return '<form class="own" data-own="'+esc(l.ref)+'"><textarea placeholder="Or write your own wording. It joins your liked cards."></textarea><button>Add mine</button></form>'}
+function compare(l){const ids=liked(l);if(!ids.length)return '<div class="stage"><p class="note">Nothing liked on this line yet. Go through the cards and Like the ones worth a second look.</p><button data-mode="cards">Back to cards</button></div>';
+ const pages=Math.ceil(ids.length/4);st.page=Math.min(st.page,pages-1);const shown=ids.slice(st.page*4,st.page*4+4).map(id=>l.versions.find(v=>v.id===id)).filter(Boolean);
+ return '<p class="note">'+ids.length+' liked. Drop the ones you don\\'t want, Keep the one to use.'+(pages>1?' Showing '+(st.page*4+1)+' to '+(st.page*4+shown.length)+'. <button data-page="-1">‹</button> <button data-page="1">›</button>':'')+'</p><div class="grid">'+shown.map(v=>{const k=kept(l).includes(v.id);
+  return '<div class="cc'+(k?' k':'')+'"><div class="text">'+mk(v.text)+'</div><div class="row"><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span><button data-drop="'+v.id+'">Drop</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button></div></div>'}).join('')+'</div>'}
+function draw(){const l=L();chips();$('#app').innerHTML=ctx(l)+(st.mode==='compare'?compare(l):cards(l))}
+document.addEventListener('click',async e=>{const t=e.target.closest('button,.dot');if(!t)return;const d=t.dataset;
+ if(d.go!==undefined)return go(+d.go);if(d.line)return go(st.line+ +d.line);if(d.mode){st.mode=d.mode;return draw()}
+ if(d.v!==undefined){st.v=+d.v;return draw()}if(d.pass!==undefined){st.v++;return draw()}
+ if(d.like){const on=await toggleLike(d.like);if(on){st.v++;draw()}return}
+ if(d.keep)return toggleKeep(d.keep);if(d.drop)return toggleLike(d.drop);if(d.page){st.page=Math.max(0,st.page+ +d.page);return draw()}});
+document.addEventListener('submit',async e=>{e.preventDefault();const f=e.target;const t=f.querySelector('textarea').value.trim();if(!t)return;
+ if(await post('/api/own',{ref:f.dataset.own,text:t})){const r=await fetch('/api/raw');const n=await r.json();Object.assign(S,n);st.mode='compare';draw()}});
+function fs(){if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen().catch(()=>{})}
+function fold(){document.body.classList.toggle('folded');localStorage.bvFold=document.body.classList.contains('folded')?'1':'';$('#fold').textContent=document.body.classList.contains('folded')?'Show header':'Fold header'}
+$('#fs').onclick=fs;$('#fold').onclick=fold;if(localStorage.bvFold){document.body.classList.add('folded');$('#fold').textContent='Show header'}
+document.addEventListener('fullscreenchange',()=>{$('#fs').textContent=document.fullscreenElement?'Exit full screen':'Full screen'});
+document.addEventListener('keydown',e=>{if(e.target.closest&&e.target.closest('textarea,input'))return;const l=L();const k=e.key.toLowerCase();
+ if(k==='f')fs();else if(k==='h')fold();else if(k==='j')go(st.line+1);else if(k==='k')go(st.line-1);else if(k==='c'){st.mode=st.mode==='compare'?'cards':'compare';draw()}
+ else if(st.mode==='cards'&&k==='arrowright'){st.v=Math.min(st.v+1,l.versions.length);draw()}else if(st.mode==='cards'&&k==='arrowleft'){st.v=Math.max(0,st.v-1);draw()}
+ else if(st.mode==='cards'&&k==='l'&&l.versions[st.v]){toggleLike(l.versions[st.v].id).then(on=>{if(on){st.v++;draw()}})}});
+draw();
+</script></body></html>
 `;
 }
 
@@ -363,9 +472,10 @@ function serve(payloadPath, argv) {
   const server = createServer((req, res) => {
     const send = (code, type, body) => { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
     try {
-      if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/?'))) return send(200, 'text/html; charset=utf-8', renderHtml(loadSidecar(payloadPath), { live: true }));
+      if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/?'))) return send(200, 'text/html; charset=utf-8', renderCards(loadSidecar(payloadPath)));
+      if (req.method === 'GET' && req.url === '/api/raw') return send(200, 'application/json', JSON.stringify(loadSidecar(payloadPath)));
       if (req.method === 'GET' && req.url === '/api/state') return send(200, 'application/json', JSON.stringify(compact(loadSidecar(payloadPath), { full: true })));
-      if (req.method === 'POST' && (req.url === '/api/accept' || req.url === '/api/own')) {
+      if (req.method === 'POST' && ['/api/accept', '/api/like', '/api/own'].includes(req.url)) {
         let raw = '';
         req.on('data', (c) => { raw += c; if (raw.length > 1e5) req.destroy(); });
         req.on('end', () => {
@@ -373,7 +483,8 @@ function serve(payloadPath, argv) {
             const b = JSON.parse(raw || '{}');
             const s = loadSidecar(payloadPath);
             if (req.url === '/api/accept') setAccepted(s, b.ref, b.id, b.on !== false);
-            else addOwn(s, b.ref, b.text);
+            else if (req.url === '/api/like') setLiked(s, b.ref, b.id, b.on !== false);
+            else addOwn(s, b.ref, b.text, { pick: 'like' });
             writeJsonAtomic(sc, s);
             scheduleSync();
             send(200, 'application/json', '{"ok":true}');
@@ -475,6 +586,10 @@ function selfTest() {
   assert(threw, 'apply refuses [N]');
   const html = renderHtml(side, { live: true });
   assert(html.includes('<mark') && !/score|rank|best|recommend/i.test(html.replace(/<style[\s\S]*?<\/style>/, '')), 'html marks [N] and never ranks');
+  setLiked(side, 'summary', 'v1'); addOwn(side, 'summary', 'Mine 2', { pick: 'like' });
+  assert(side.lines[0].liked.length === 2 && !side.lines[0].accepted.includes('v4'), 'likes are separate from picks');
+  const cards = renderCards(side);
+  assert(cards.includes('requestFullscreen') && cards.includes('Fold header') && !/\bscore|\brank|\bbest\b|recommend/i.test(cards.replace(/<style[\s\S]*?<\/style>/, '')), 'cards page: full screen, fold, never ranks');
   const c = compact(side);
   assert(c.total === 3 && c.picked === 1, 'compact counts');
   assert(beadBody(side, 'f').includes('PICKED'), 'bead body lists picks');
