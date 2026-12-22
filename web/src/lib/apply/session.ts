@@ -1,14 +1,41 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium, type Browser, type BrowserContext, type Page, type Frame, type Response } from "playwright-core";
+import { resolveCodeRoot, resolveRootScript } from "@/lib/core/code-root.mjs";
 import { extractForm, type ApplyField, type ExtractedForm } from "./extract";
 import { parseGreenhouse, fetchGreenhouseSchema } from "./greenhouse";
-import { statusBlock, dismissConsent, tryApplyTrigger, dropNewTabs, classifyEmpty, captchaWarning, multiStepInfo, verifyFill, type ApplyIssue } from "./diagnose";
+import { statusBlock, dismissConsent, tryApplyTrigger, blockedAfterAction, waitForBlankPopup, dropNewTabs, classifyEmpty, captchaWarning, multiStepInfo, verifyFill, type ApplyIssue } from "./diagnose";
 import { interpretFormWithAgent } from "./agent-interpret";
 import { pickComboboxOption } from "./option-match.mjs";
 import { isResumeLabel } from "./resume-label.mjs";
+import { cvUploadFile } from "./upload-name.mjs";
 import { resolveCli } from "../clis";
 import { fencingReport } from "../cli-fencing.mjs";
 import { CAPS } from "../worker-capabilities.mjs";
 import { assertSafeApplyUrl, installApplyEgressGuard, isUnsafeApplyUrlError, isBlockedNavigation, UnsafeApplyUrlError } from "./url-guard.mjs";
+import { unsupportedAtsMessage, unsupportedInAppAts } from "./unsupported-ats.mjs";
+
+type ApplyLaunch = { headless?: boolean; channel?: string; args?: string[] };
+
+function applyScopeFile(): string {
+  const explicit = (process.env.CAREER_OPS_CODE_ROOT || "").trim();
+  if (explicit) return resolveRootScript(resolveCodeRoot(process.cwd(), process.env), "apply-scope");
+  // resolveCodeRoot assumes cwd is <checkout>/web. node --test from the
+  // checkout walks up to the parent and misses apply-scope.mjs.
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolveRootScript(resolveCodeRoot(process.cwd(), process.env), "apply-scope"),
+    resolveRootScript(path.resolve(process.cwd()), "apply-scope"),
+    resolveRootScript(path.resolve(here, "../../../.."), "apply-scope"),
+  ];
+  return candidates.find((file) => existsSync(file)) || candidates[0];
+}
+
+async function applyLaunch(): Promise<{ HEADED_APPLY_LAUNCH: ApplyLaunch; BUNDLED_HEADED_LAUNCH: ApplyLaunch }> {
+  const file = applyScopeFile();
+  return import(/* webpackIgnore: true */ pathToFileURL(file).href) as Promise<{ HEADED_APPLY_LAUNCH: ApplyLaunch; BUNDLED_HEADED_LAUNCH: ApplyLaunch }>;
+}
 
 /** The frame with the most interactive controls — where the agentic interpreter
  *  should look when deterministic extraction found nothing usable. */
@@ -117,10 +144,6 @@ async function enrichFromAts(url: string, fields: ApplyField[]): Promise<void> {
   }
 }
 
-// A persistent apply SESSION keeps one real-form page open (headed-but-off-screen)
-// so we can: extract → (user verifies pre-filled answers) → FILL the real form →
-// bringToFront() for the human to submit it themselves. Headed (channel:chrome) =
-// the user's own Chrome on their residential IP (best ATS success); never submits.
 type Session = { id: string; url: string; title: string; fields: ApplyField[]; context: BrowserContext; page: Page; frame: Frame; createdAt: number; formShot?: string };
 
 declare global {
@@ -136,18 +159,15 @@ const SESSIONS: Map<string, Session> = (globalThis.__coApplySessions ??= new Map
 async function headedBrowser(): Promise<Browser> {
   const b = globalThis.__coHeadedBrowser;
   if (b && b.isConnected()) return b;
+  const { HEADED_APPLY_LAUNCH, BUNDLED_HEADED_LAUNCH } = await applyLaunch();
   let nb: Browser;
   try {
-    nb = await chromium.launch({
-      channel: "chrome",
-      headless: false,
-      args: ["--window-position=-3200,-3200", "--window-size=1280,940"], // off-screen during fill; moved on-screen at handoff
-    });
+    nb = await chromium.launch(HEADED_APPLY_LAUNCH);
   } catch {
     // No system Google Chrome → fall back to Playwright's bundled Chromium if
     // present; otherwise a clear, actionable error.
     try {
-      nb = await chromium.launch({ headless: false, args: ["--window-position=-3200,-3200", "--window-size=1280,940"] });
+      nb = await chromium.launch(BUNDLED_HEADED_LAUNCH);
     } catch {
       throw new Error("The apply feature needs Google Chrome. Install Chrome (or run: npx playwright install chromium) and try again.");
     }
@@ -184,7 +204,13 @@ async function nudgeScroll(page: Page): Promise<void> {
   await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
 }
 
-export async function openSession(url: string, cliId?: string, forceAgent?: boolean, noApplyBtn?: boolean): Promise<{ id: string; title: string; fields: ApplyField[]; shots: string[]; issues: ApplyIssue[]; needsDrive?: boolean }> {
+type OpenedApplySession = { id: string; title: string; fields: ApplyField[]; shots: string[]; issues: ApplyIssue[]; needsDrive?: boolean };
+type UnsupportedApplySession = { unsupported: { vendor: string; label: string; postingUrl: string }; message: string };
+
+export async function openSession(url: string, cliId?: string, forceAgent?: boolean, noApplyBtn?: boolean): Promise<OpenedApplySession | UnsupportedApplySession> {
+  // Workday, iCIMS, and UKG have no in-app fill. Refuse before Chrome starts.
+  const blockedAts = await unsupportedInAppAts(url);
+  if (blockedAts) return { unsupported: blockedAts, message: unsupportedAtsMessage(blockedAts.label) };
   // Refuse before launching any navigation, so an obviously-internal target
   // never reaches Playwright at all.
   await assertSafeApplyUrl(url);
@@ -221,6 +247,14 @@ export async function openSession(url: string, cliId?: string, forceAgent?: bool
     if (SESSIONS.size === 0) scheduleIdleClose();
     throw e;
   }
+  // A career page can redirect onto a blocked portal. Close before scroll,
+  // screenshots, or the Apply click that opens a second window.
+  const landedAts = await unsupportedInAppAts(page.url());
+  if (landedAts) {
+    await context.close().catch(() => {});
+    if (SESSIONS.size === 0) scheduleIdleClose();
+    return { unsupported: landedAts, message: unsupportedAtsMessage(landedAts.label, true) };
+  }
   await snap(); // first paint
   const sBlock = statusBlock(resp?.status(), resp ? resp.headers() : {});
   if (sBlock) return abort(sBlock.message);
@@ -234,6 +268,12 @@ export async function openSession(url: string, cliId?: string, forceAgent?: bool
   await Promise.race(page.frames().map((f) => f.waitForSelector(formSel, { timeout: 12_000 }).catch(() => null))).catch(() => {});
   await page.waitForTimeout(1200);
   await dropNewTabs(page); // make any "Apply" link/popup navigate in OUR tab
+  const settledAts = await unsupportedInAppAts(page.url());
+  if (settledAts) {
+    await context.close().catch(() => {});
+    if (SESSIONS.size === 0) scheduleIdleClose();
+    return { unsupported: settledAts, message: unsupportedAtsMessage(settledAts.label, true) };
+  }
   await snap(); // settled
 
   // 4) Extract from the richest frame; if nothing yet, try (a) a scroll pass to
@@ -247,12 +287,30 @@ export async function openSession(url: string, cliId?: string, forceAgent?: bool
     await page.waitForTimeout(400);
     ({ frame, form } = await pickFormFrame(page));
   }
-  if (!noApplyBtn && !looksLikeApplicationForm(form) && (await tryApplyTrigger(page))) {
-    await Promise.race(page.frames().map((f) => f.waitForSelector(formSel, { timeout: 6_000 }).catch(() => null))).catch(() => {});
-    await page.waitForTimeout(800);
-    await dropNewTabs(page);
-    ({ frame, form } = await pickFormFrame(page));
-    await snap();
+  if (!noApplyBtn && !looksLikeApplicationForm(form)) {
+    const trigger = await tryApplyTrigger(page);
+    // The Apply control points at Workday, iCIMS, or UKG. Close this window
+    // instead of following it or handing the page to the drive agent.
+    if (trigger && typeof trigger === "object" && "blocked" in trigger) {
+      const hit = await unsupportedInAppAts(trigger.blocked);
+      await context.close().catch(() => {});
+      if (SESSIONS.size === 0) scheduleIdleClose();
+      if (hit) return { unsupported: hit, message: unsupportedAtsMessage(hit.label, true) };
+    } else if (trigger && typeof trigger === "object" && "followed" in trigger) {
+      await Promise.race(page.frames().map((f) => f.waitForSelector(formSel, { timeout: 6_000 }).catch(() => null))).catch(() => {});
+      await page.waitForTimeout(800);
+      await dropNewTabs(page);
+      await waitForBlankPopup(page, trigger.followed);
+      const lateUrl = await blockedAfterAction(page, trigger.followed, false);
+      const lateAts = lateUrl ? await unsupportedInAppAts(lateUrl) : null;
+      if (lateAts) {
+        await context.close().catch(() => {});
+        if (SESSIONS.size === 0) scheduleIdleClose();
+        return { unsupported: lateAts, message: unsupportedAtsMessage(lateAts.label, true) };
+      }
+      ({ frame, form } = await pickFormFrame(page));
+      await snap();
+    }
   }
   await enrichFromAts(url, form.fields); // clean labels + real options for known ATS (Greenhouse)
   await snap();
@@ -423,6 +481,7 @@ export async function fillSession(
   answers: Record<string, string>,
   fieldsMeta: ApplyField[],
   cvPath?: string,
+  cvUploadName?: string,
 ): Promise<{ steps: FillStep[]; navigated: boolean; issues: ApplyIssue[] }> {
   const s = SESSIONS.get(id);
   if (!s) throw new Error("apply session not found (it may have expired)");
@@ -453,20 +512,20 @@ export async function fillSession(
   //    time; setInputFiles works even when the ATS visually hides it behind a
   //    dropzone. Other file fields (cover letter, portfolio) are left to the user.
   if (cvPath) {
+    // The employer sees the uploaded file's name, so send cvUploadName when
+    // given; the file on disk keeps its own name (#6399).
+    const cvFile = cvUploadFile(cvPath, cvUploadName);
     for (const meta of fieldsMeta) {
       if (!isResumeField(meta)) continue;
       let ok = false;
       try {
-        await s.frame.locator(`[data-co-field="${cssAttr(meta.id)}"]`).first().setInputFiles(cvPath);
+        await s.frame.locator(`[data-co-field="${cssAttr(meta.id)}"]`).first().setInputFiles(cvFile);
         ok = true;
       } catch {
-        // fallback: any file input inside the same field container
-        try {
-          await s.frame.locator(`input[type=file]`).first().setInputFiles(cvPath);
-          ok = true;
-        } catch {
-          ok = false;
-        }
+        // A replaced/missing resume control does not identify another upload.
+        // The first file input may be a cover letter or portfolio: leave it for
+        // the user rather than attach the CV to an unrelated field.
+        ok = false;
       }
       steps.push({ fieldId: meta.id, label: `${meta.label || "Resume"} (CV attached)`, ok, thumb: await shoot() });
     }
@@ -494,8 +553,10 @@ export async function fillSession(
         await loc.scrollIntoViewIfNeeded().catch(() => {});
         await loc.click();
         await s.page.waitForTimeout(150);
-        await loc.pressSequentially(value, { delay: 15 }).catch(async () => {
-          await s.page.keyboard.type(value);
+        // No line breaks reach the keyboard: an Enter in a form can submit it.
+        const typed = String(value).replace(/[\r\n]+/g, " ");
+        await loc.pressSequentially(typed, { delay: 15 }).catch(async () => {
+          await s.page.keyboard.insertText(typed);
         });
         await s.page.waitForTimeout(300);
         const menu = '.select__menu .select__option, .select__menu-list [role="option"], [class*="menu" i] [role="option"]';

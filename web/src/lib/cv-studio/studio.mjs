@@ -127,6 +127,17 @@ export function emptyEdits(sourceHash) {
   return { v: 1, sourceHash, preset: { ...DEFAULT_PRESET }, use: {}, hidden: [], shown: [], order: {}, restored: {} };
 }
 
+/** True when Reset would change nothing. A fresh object here would still count as a new undo step. */
+function isUntouched(edits) {
+  return edits.preset.length === DEFAULT_PRESET.length
+    && edits.preset.tone === DEFAULT_PRESET.tone
+    && edits.hidden.length === 0
+    && edits.shown.length === 0
+    && Object.keys(edits.use).length === 0
+    && Object.keys(edits.order).length === 0
+    && Object.keys(edits.restored).length === 0;
+}
+
 /**
  * Edits saved against another version of the tailored CV are dropped rather
  * than misapplied to whatever bullets now sit at the same ids. Null when `raw`
@@ -172,8 +183,19 @@ export function parseEdits(raw, sourceHash) {
  *   | {type: "restore", item: string, index: number}
  *   | {type: "unrestore", item: string, index: number}
  *   | {type: "preset", preset: Partial<Preset>}
- *   | {type: "reset"}} StudioAction
+ *   | {type: "reset"}
+ *   | {type: "replace", edits: StudioEdits}} StudioAction
  */
+
+/** @param {BulletUse} a @param {BulletUse} b */
+function sameBulletUse(a, b) {
+  if (a.kind !== b.kind) return false;
+  if (a.kind !== "custom") return true;
+  if (a.text !== b.text) return false;
+  const left = a.keywords;
+  const right = b.keywords;
+  return left.length === right.length && left.every((word, i) => word === right[i]);
+}
 
 /**
  * @param {StudioEdits} edits
@@ -183,8 +205,11 @@ export function parseEdits(raw, sourceHash) {
  */
 export function studioReducer(edits, action, doc) {
   switch (action.type) {
-    case "use":
+    case "use": {
+      const chosen = edits.use[action.id];
+      if (chosen && sameBulletUse(chosen, action.use)) return edits;
       return { ...edits, use: { ...edits.use, [action.id]: action.use } };
+    }
     case "toggle": {
       const isHidden = hiddenSet(doc, edits).has(action.id);
       const presetHides = presetHidden(doc, edits.preset).has(action.id);
@@ -207,10 +232,15 @@ export function studioReducer(edits, action, doc) {
     }
     case "unrestore":
       return { ...edits, restored: { ...edits.restored, [action.item]: (edits.restored[action.item] ?? []).filter((i) => i !== action.index) } };
-    case "preset":
-      return { ...edits, preset: { ...edits.preset, ...action.preset } };
+    case "preset": {
+      const preset = { ...edits.preset, ...action.preset };
+      if (preset.length === edits.preset.length && preset.tone === edits.preset.tone) return edits;
+      return { ...edits, preset };
+    }
     case "reset":
-      return emptyEdits(edits.sourceHash);
+      return isUntouched(edits) ? edits : emptyEdits(edits.sourceHash);
+    case "replace":
+      return action.edits;
   }
 }
 
@@ -309,8 +339,9 @@ export function resolveStudio(doc, edits) {
  * @returns {{op: "same"|"del"|"ins", text: string}[]}
  */
 export function wordDiff(before, after) {
-  const a = before.split(/(\s+)/).filter(Boolean);
-  const b = after.split(/(\s+)/).filter(Boolean);
+  const tokens = (t) => t.match(/\s+|[,;:](?=\s|$)|[^\s,;:]+|[,;:]/g) ?? [];
+  const a = tokens(before);
+  const b = tokens(after);
   const dp = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
   for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
   const out = [];
@@ -331,5 +362,93 @@ export function wordDiff(before, after) {
   }
   while (i < a.length) push("del", a[i++]);
   while (j < b.length) push("ins", b[j++]);
+  return readableRuns(out);
+}
+
+const SHORT_SAME = 2;
+
+/**
+ * A raw word diff of a rewrite interleaves small matches ("the", ",") between
+ * changes and reads as noise. Short unchanged stretches between two changes
+ * are folded into the change, and each change prints as all removed words,
+ * then all inserted words.
+ *
+ * @param {{op: "same"|"del"|"ins", text: string}[]} parts
+ */
+function readableRuns(parts) {
+  const isShort = (t) => t.trim().split(/\s+/).filter(Boolean).length <= SHORT_SAME;
+  const out = [];
+  let del = "";
+  let ins = "";
+  const flush = () => {
+    if (del) out.push({ op: "del", text: del });
+    if (ins) out.push({ op: "ins", text: ins });
+    del = "";
+    ins = "";
+  };
+  parts.forEach((p, k) => {
+    if (p.op === "del") del += p.text;
+    else if (p.op === "ins") ins += p.text;
+    else if (
+      (del || ins) &&
+      k < parts.length - 1 &&
+      isShort(p.text) &&
+      ((parts[k - 1]?.op === "del" && parts[k + 1]?.op === "ins") ||
+        (parts[k - 1]?.op === "ins" && parts[k + 1]?.op === "del"))
+    ) {
+      del += p.text;
+      ins += p.text;
+    } else {
+      flush();
+      out.push(p);
+    }
+  });
+  flush();
   return out;
+}
+
+/** How many earlier edit states Undo can step back through. */
+export const UNDO_LIMIT = 30;
+
+/**
+ * The undo history after recording `state`: oldest first, so Undo pops the
+ * most recent. Past the limit the oldest state is dropped.
+ *
+ * @param {StudioEdits[]} history
+ * @param {StudioEdits} state - The edits from before the change being recorded.
+ * @param {number} [limit]
+ * @returns {StudioEdits[]}
+ */
+export function pushUndo(history, state, limit = UNDO_LIMIT) {
+  return [...history, state].slice(-limit);
+}
+
+/**
+ * Cmd+Z or Ctrl+Z steps back. Shift stays out so Cmd+Shift+Z and Ctrl+Shift+Z
+ * remain redo. Caps Lock reports Z with shift off, so the letter is folded.
+ *
+ * @param {{ key?: string, shiftKey?: boolean, metaKey?: boolean, ctrlKey?: boolean }} event
+ * @returns {boolean}
+ */
+export function isStudioUndoKey(event) {
+  const key = typeof event?.key === "string" ? event.key.toLowerCase() : "";
+  return key === "z" && event.shiftKey !== true && Boolean(event.metaKey || event.ctrlKey);
+}
+
+/**
+ * Record one edit against the edits on screen now.
+ *
+ * A wording save can call this after an await. The edits argument has to be
+ * the current ones, not the snapshot from when that request started, or Undo
+ * drops a hide that happened in between.
+ *
+ * @param {StudioEdits} current
+ * @param {StudioAction} action
+ * @param {StudioDoc} doc
+ * @param {StudioEdits[]} history
+ */
+export function applyRecordedEdit(current, action, doc, history) {
+  const next = studioReducer(current, action, doc);
+  if (next === current) return { edits: current, history, recorded: false };
+  return { edits: next, history: pushUndo(history, current), recorded: true };
 }
