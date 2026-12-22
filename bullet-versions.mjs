@@ -25,15 +25,19 @@
  * `experience[i].bullets[j]`, so a line here, its bead binding and its approval
  * state all share one name.
  *
- * Card keys: each card wears a key from a swappable key set (lib/hat-keys.mjs by
- * default: Cursorless's own hat shape ids, spoken forms and SVGs, read from the
- * checkout at --cursorless). Shapes render as inline SVG; a spoken name works
- * anywhere a v-number does.
+ * Cursorless: the page uses @cursorless/lib-embed from the user's Cursorless
+ * fork (packages/lib-embed, built to dist/; --embed=<dist dir>, default
+ * $CURSORLESS_EMBED or ~/code/cursorless/packages/lib-embed/dist). `serve`
+ * hands those files to the page as they are, and the page runs the real
+ * Cursorless engine on the cards on screen (one card per line of one
+ * in-memory document) and draws its hats, so a word can be named aloud
+ * ("blue air"). Without the build the page works the same, without hats.
  *
- * Hats: when the allocate-hats IIFE bundle (Cursorless's real hat allocator,
- * vendored; default ~/code/allocate-hats/dist/allocate-hats.iife.js) is
- * present, `serve` puts Cursorless hats on the words of the cards on screen so
- * a word can be named aloud ("blue air"). Without it the page works the same.
+ * Card keys: each card wears a key from a swappable key set: lib-embed's
+ * hatShapes() by default (lib/hat-keys-embed.mjs), lib/hat-keys.mjs (reads a
+ * Cursorless checkout) when there is no build, or any module passed with
+ * --keys that exports loadKeys(). Shapes render as inline SVG; a spoken name
+ * works anywhere a v-number does.
  *
  * Beads: `sync` keeps one review bead per payload (default store `brain`,
  * labels project:career-ops + bullet-review) whose description lists every line
@@ -55,7 +59,7 @@
  *   node bullet-versions.mjs unaccept <payload.json> <ref> <id>
  *   node bullet-versions.mjs own    <payload.json> <ref> <text> add the human's own wording, accepted
  *   node bullet-versions.mjs render <payload.json> [--out=file.html]
- *   node bullet-versions.mjs serve  <payload.json> [--port=4390] [--host=127.0.0.1] [--sync] [--hats=path/to/allocate-hats.iife.js] [--cursorless=~/code/cursorless] [--keys=other-keyset.mjs]
+ *   node bullet-versions.mjs serve  <payload.json> [--port=4390] [--host=127.0.0.1] [--sync] [--embed=cursorless/packages/lib-embed/dist] [--cursorless=~/code/cursorless] [--keys=other-keyset.mjs]
  *   node bullet-versions.mjs sync   <payload.json> [--store=brain]
  *   node bullet-versions.mjs apply  <payload.json> <ref>        write the single accepted text into the payload (keeps a .bak)
  *   node bullet-versions.mjs --self-test
@@ -74,6 +78,7 @@ import { homedir } from 'os';
 import { basename, join, resolve } from 'path';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { loadKeys as loadCursorlessKeys } from './lib/hat-keys.mjs';
+import { defaultEmbedDir, hasEmbed, loadKeys as loadEmbedKeys } from './lib/hat-keys-embed.mjs';
 
 export const ANGLES = [
   'outcome-first', 'problem-first', 'user-first', 'scale-first', 'how-first',
@@ -388,7 +393,7 @@ details{font-size:14px;color:var(--mute);margin:2px 0 8px}details ul{margin:4px 
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px;width:100%;align-content:start;overflow:auto}
 .cc.l{border-color:var(--like);background:var(--likebg)}.cc{position:relative}.shape{position:absolute;top:8px;right:12px;display:flex;flex-direction:column;align-items:center;color:var(--ink);font-size:11px;line-height:1.1}.shape svg{width:34px;height:26px}.cc .row:first-child{padding-right:56px}.cc.focus{outline:4px solid var(--ink);outline-offset:3px}.grid.all{grid-template-columns:repeat(auto-fill,minmax(340px,1fr));flex:1}.grid.all .cc .text{font-size:18px}.cc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:12px}.cc.k{border-color:var(--acc);background:var(--accbg)}.cc .text{font-size:20px;line-height:1.4;flex:1}
 .cc .row{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--mute)}.cc .row .sp{flex:1}
-.note{color:var(--mute);font-size:14px;margin:6px 0}.hat{position:relative}.hat::before{content:'';position:absolute;left:50%;top:-.22em;width:.42em;height:.2em;border-radius:50%;transform:translateX(-50%);background:var(--hc)}body.hats .cc .text{line-height:1.85}.hat[data-c=gray]{--hc:#8a8a8a}.hat[data-c=blue]{--hc:#3b7ff0}.hat[data-c=green]{--hc:#26a24a}.hat[data-c=red]{--hc:#e0393e}.hat[data-c=pink]{--hc:#ec6fb9}.hat[data-c=yellow]{--hc:#e2b900}.hat[data-c=purple]{--hc:#9457e0}.hat[data-c=black]{--hc:#111}.hat[data-c=white]{--hc:#fff}.hat[data-c=white]::before,.hat[data-c=black]::before{box-shadow:0 0 0 1px #888}.vid{font-weight:700;color:var(--ink);font-size:15px}.lid{font-weight:800;color:var(--ink);margin-right:8px;font-size:26px;vertical-align:middle}.cc .vid{font-size:18px}
+.note{color:var(--mute);font-size:14px;margin:6px 0}body.hats .cc .text{line-height:1.85}.vid{font-weight:700;color:var(--ink);font-size:15px}.lid{font-weight:800;color:var(--ink);margin-right:8px;font-size:26px;vertical-align:middle}.cc .vid{font-size:18px}
 mark{background:var(--warnbg);color:var(--warn);padding:0 3px;border-radius:3px}
 .own{display:flex;gap:8px;width:100%;max-width:980px;margin-top:16px}.own textarea{flex:1;font:inherit;min-height:42px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
 .keys{font-size:12px;color:var(--mute);text-align:center;margin-top:8px}kbd{border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:11px}
@@ -398,7 +403,6 @@ mark{background:var(--warnbg);color:var(--warn);padding:0 3px;border-radius:3px}
 <div class="tools"><button id="fold" title="Fold the header (H)">Fold header</button><button id="hats" title="Cursorless hats on card words (T)">Hats</button><button id="fs" title="Full screen (F)">Full screen</button></div></header>
 <button id="unfold" class="float" title="Show the header (H)">☰ Header</button>
 <main id="app"></main>
-<script src="/vendor/allocate-hats.js"></script>
 <script>
 const S=${data};const SH=${shapeData};
 const st={line:Math.max(0,Math.min(S.lines.length-1,+(location.hash.slice(1))||0)),v:0,mode:'cards',page:0};
@@ -428,16 +432,13 @@ function compare(l){const ids=liked(l);if(!ids.length)return '<div class="stage"
  return '<p class="note">'+ids.length+' liked. Drop the ones you don\\'t want, Keep the one to use.'+(pages>1?' Showing '+(st.page*4+1)+' to '+(st.page*4+shown.length)+'. <button data-page="-1">‹</button> <button data-page="1">›</button>':'')+'</p><div class="grid">'+shown.map(v=>{const k=kept(l).includes(v.id);
   return '<div class="cc'+(k?' k':'')+foc(v.id)+'" data-vcard="'+v.id+'">'+shp(l,v.id)+'<div class="text" data-raw="'+esc(v.text)+'">'+mk(v.text)+'</div><div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span><button data-drop="'+v.id+'">Drop</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button></div></div>'}).join('')+'</div>'}
 function draw0(){const l=L();chips();$('#app').innerHTML=ctx(l)+(st.mode==='compare'?compare(l):cards(l))}
-const HATS=typeof globalThis.allocateHats==='function';let hatsOn=HATS&&localStorage.bvHats!=='off';let prevHats=null;
-const TOK=/[\\p{L}\\p{N}]+|[^\\s\\p{L}\\p{N}]/gu;
-function hatify(){document.body.classList.toggle('hats',hatsOn);const b=$('#hats');if(b){b.style.display=HATS?'':'none';b.textContent=hatsOn?'Hats on':'Hats off'}
- if(!hatsOn||!HATS)return;const els=[...document.querySelectorAll('.cc .text')];const tokens=[],where=[];
- els.forEach((el,line)=>{const raw=el.dataset.raw;if(raw==null)return;let m;TOK.lastIndex=0;while((m=TOK.exec(raw))){if(m[0]==='N'&&raw.slice(m.index-1,m.index+2)==='[N]')continue;tokens.push({text:m[0],position:{line,character:m.index}});where.push({el,start:m.index,text:m[0]})}});
- if(!tokens.length)return;let hats;try{hats=globalThis.allocateHats({tokens,cursorPosition:{line:0,character:0},oldAssignments:prevHats||undefined,stability:'balanced'})}catch(e){console.warn(e);return}prevHats=hats;
- const per=new Map();hats.forEach(h=>{const w=where[h.tokenIdx];if(!per.has(w.el))per.set(w.el,[]);per.get(w.el).push({pos:w.start+h.charIdx,c:h.styleName.split('-')[0]})});
- for(const el of els){const raw=el.dataset.raw;if(raw==null)continue;const hs=(per.get(el)||[]).sort((a,b)=>a.pos-b.pos);let out='',i=0;
-  for(const h of hs){out+=raw.slice(i,h.pos);const ch=[...raw.slice(h.pos)][0];out+='\\u0001'+h.c+'\\u0002'+ch+'\\u0003';i=h.pos+ch.length}out+=raw.slice(i);
-  el.innerHTML=mk(out).replace(/\\u0001([a-z]+)\\u0002([\\s\\S]*?)\\u0003/g,(_,c,ch)=>'<span class="hat" data-c="'+c+'">'+ch+'</span>')}}
+let E=null,D=null,hatsOn=localStorage.bvHats!=='off',hatSeq=0;
+Promise.all([import('/vendor/lib-embed/index.js'),import('/vendor/lib-embed/dom.js')]).then(([e,d])=>{E=e;D=d;const st=document.createElement('style');st.textContent=E.hatCss();document.head.append(st);draw()}).catch(()=>{});
+function markN(el){const ch=[...el.querySelectorAll('.cl-ch')];for(let i=0;i+2<ch.length;i++){if(ch[i].textContent==='['&&ch[i+1].textContent==='N'&&ch[i+2].textContent===']'){const m=document.createElement('mark');m.title='Unknown number: fill in or drop';ch[i].before(m);m.append(ch[i],ch[i+1],ch[i+2]);i+=2}}}
+function hatify(){document.body.classList.toggle('hats',hatsOn&&!!E);const b=$('#hats');if(b){b.style.display=E?'':'none';b.textContent=hatsOn?'Hats on':'Hats off'}
+ if(!hatsOn||!E)return;const els=[...document.querySelectorAll('.cc .text')].filter(el=>el.dataset.raw!=null);if(!els.length)return;
+ const seq=++hatSeq;const lines=els.map(el=>el.dataset.raw.replace(/\\s+/g,' '));
+ E.createSession(lines.join('\\n')).then(s=>{if(seq!==hatSeq)return;const by=E.hatsByLine(s.state().hats);els.forEach((el,i)=>{D.renderLine(el,lines[i],by.get(i));markN(el)})}).catch(e=>console.warn(e))}
 function draw(){draw0();hatify();const f=document.querySelector('.cc.focus');if(f&&f.scrollIntoView)f.scrollIntoView({block:'nearest',behavior:'smooth'})}
 document.addEventListener('click',async e=>{const t=e.target.closest('button,.dot');if(!t)return;const d=t.dataset;
  if(d.go!==undefined)return go(+d.go);if(d.line)return go(st.line+ +d.line);if(d.mode){st.mode=d.mode;return draw()}
@@ -451,7 +452,7 @@ function fold(){document.body.classList.toggle('folded');localStorage.bvFold=doc
 $('#fs').onclick=fs;$('#hats').onclick=()=>{hatsOn=!hatsOn;localStorage.bvHats=hatsOn?'on':'off';draw()};$('#fold').onclick=fold;$('#unfold').onclick=fold;if(localStorage.bvFold)document.body.classList.add('folded');
 document.addEventListener('fullscreenchange',()=>{$('#fs').textContent=document.fullscreenElement?'Exit full screen':'Full screen'});
 document.addEventListener('keydown',e=>{if(e.target.closest&&e.target.closest('textarea,input'))return;const l=L();const k=e.key.toLowerCase();
- if(k==='t'&&HATS){hatsOn=!hatsOn;localStorage.bvHats=hatsOn?'on':'off';draw()}else if(k==='f')fs();else if(k==='h')fold();else if(k==='j')go(st.line+1);else if(k==='k')go(st.line-1);else if(k==='c'){st.mode=st.mode==='compare'?'cards':'compare';draw()}
+ if(k==='t'&&E){hatsOn=!hatsOn;localStorage.bvHats=hatsOn?'on':'off';draw()}else if(k==='f')fs();else if(k==='h')fold();else if(k==='j')go(st.line+1);else if(k==='k')go(st.line-1);else if(k==='c'){st.mode=st.mode==='compare'?'cards':'compare';draw()}
  else if(/^[1-9]$/.test(k)){const v=l.versions.find(x=>x.id==='v'+k);if(v)toggleLike(v.id)}
  else if(k==='arrowright')go(st.line+1);else if(k==='arrowleft')go(st.line-1);});
 let seen=S.updated;
@@ -537,8 +538,11 @@ function serve(payloadPath, argv) {
   const doSync = flag(argv, 'sync', false);
   const keysMod = flag(argv, 'keys', null);
   let keys = [];
-  const keysReady = (keysMod ? import(resolve(String(keysMod))).then((m) => m.loadKeys({ root: flag(argv, 'cursorless', undefined) })) : Promise.resolve(loadCursorlessKeys({ root: flag(argv, 'cursorless', undefined) || undefined }))).then((k) => { keys = k; }).catch((e) => console.error(`keys: ${e.message}`));
-  const hatsLib = resolve(String(flag(argv, 'hats', process.env.BULLET_VERSIONS_HATS || join(homedir(), 'code', 'allocate-hats', 'dist', 'allocate-hats.iife.js'))));
+  const embedDir = resolve(String(flag(argv, 'embed', defaultEmbedDir())));
+  const root = flag(argv, 'cursorless', undefined) || undefined;
+  const keysReady = (keysMod ? import(resolve(String(keysMod))).then((m) => m.loadKeys({ root, embed: embedDir }))
+    : hasEmbed(embedDir) ? loadEmbedKeys({ embed: embedDir }) : Promise.resolve(loadCursorlessKeys({ root })))
+    .then((k) => { keys = k; }).catch((e) => console.error(`keys: ${e.message}`));
   const sc = sidecarPath(payloadPath);
   let syncTimer = null;
   const scheduleSync = () => {
@@ -552,7 +556,8 @@ function serve(payloadPath, argv) {
     const send = (code, type, body) => { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
     try {
       if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/?'))) return send(200, 'text/html; charset=utf-8', renderCards(loadSidecar(payloadPath), { keys }));
-      if (req.method === 'GET' && req.url === '/vendor/allocate-hats.js') return existsSync(hatsLib) ? send(200, 'text/javascript; charset=utf-8', readFileSync(hatsLib)) : send(404, 'text/plain', 'no allocate-hats bundle');
+      const vendor = req.method === 'GET' && /^\/vendor\/lib-embed\/([\w.-]+\.js(?:\.map)?)$/.exec(req.url);
+      if (vendor) { const f = join(embedDir, vendor[1]); return existsSync(f) ? send(200, f.endsWith('.map') ? 'application/json' : 'text/javascript; charset=utf-8', readFileSync(f)) : send(404, 'text/plain', 'no lib-embed build'); }
       if (req.method === 'GET' && req.url === '/api/raw') return send(200, 'application/json', JSON.stringify(loadSidecar(payloadPath)));
       if (req.method === 'GET' && req.url === '/api/state') return send(200, 'application/json', JSON.stringify(compact(loadSidecar(payloadPath), { full: true })));
       if (req.method === 'POST' && ['/api/accept', '/api/like', '/api/own', '/api/update'].includes(req.url)) {
@@ -576,7 +581,7 @@ function serve(payloadPath, argv) {
       return send(404, 'text/plain', 'not found');
     } catch (e) { return send(500, 'text/plain', e.message); }
   });
-  server.listen(port, host, () => console.log(`bullet versions: http://${host}:${port}/  (${sc})${existsSync(hatsLib) ? `  hats: ${hatsLib}` : '  hats: off (no allocate-hats bundle)'}`));
+  server.listen(port, host, () => console.log(`bullet versions: http://${host}:${port}/  (${sc})${hasEmbed(embedDir) ? `  cursorless: ${embedDir}` : `  hats: off (no lib-embed build in ${embedDir})`}`));
 }
 
 function main(argv) {
