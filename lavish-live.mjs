@@ -53,7 +53,7 @@ const ROOT = dirname(fileURLToPath(import.meta.url));
 const HTMX_SRC = join(ROOT, 'lib', 'vendor', 'htmx-2.0.4.min.js');
 const HTMX_NAME = 'htmx.min.js';
 
-const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const slug = (ref) => ref.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '');
 
 const LIVE_CSS = `
