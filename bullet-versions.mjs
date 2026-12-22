@@ -311,7 +311,7 @@ button:hover{border-color:var(--mute)}button.on{border-color:var(--like);color:v
 header{border-bottom:1px solid var(--line);padding:10px 20px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
 header h1{font-size:16px;margin:0}.meta{color:var(--mute);font-size:13px}.chips{display:flex;gap:4px;flex-wrap:wrap;flex:1}
 .chip{min-width:30px;padding:2px 8px;font-size:12px;border-radius:999px}.chip.cur{outline:2px solid var(--ink)}.chip.has-like{border-color:var(--like)}.chip.has-keep{background:var(--accbg);border-color:var(--acc);color:var(--acc)}
-body.folded header .full{display:none}body.folded header{padding:4px 20px}
+body.folded header{display:none}.float{display:none;position:absolute;top:10px;right:14px;z-index:10;box-shadow:0 2px 8px rgba(0,0,0,.12)}body.folded .float{display:block}
 .tools{display:flex;gap:6px;margin-left:auto}
 main{flex:1;display:flex;flex-direction:column;max-width:1280px;width:100%;margin:0 auto;padding:14px 24px 20px;min-height:0}
 .ctx{display:flex;gap:10px;align-items:flex-start}.ctx .w{flex:1;min-width:0}.where{font-size:13px;color:var(--mute)}
@@ -336,6 +336,7 @@ mark{background:var(--warnbg);color:var(--warn);padding:0 3px;border-radius:3px}
 <header><div class="full"><h1>Bullet versions</h1><span class="meta">${esc(side.payload)}${side.review_bead ? ` · bead ${esc(side.review_bead)}` : ''}</span></div>
 <span class="meta"><span id="kept"></span></span><div class="chips full" id="chips"></div>
 <div class="tools"><button id="fold" title="Fold the header (H)">Fold header</button><button id="fs" title="Full screen (F)">Full screen</button></div></header>
+<button id="unfold" class="float" title="Show the header (H)">☰ Header</button>
 <main id="app"></main>
 <script>
 const S=${data};
@@ -376,8 +377,8 @@ document.addEventListener('click',async e=>{const t=e.target.closest('button,.do
 document.addEventListener('submit',async e=>{e.preventDefault();const f=e.target;const t=f.querySelector('textarea').value.trim();if(!t)return;
  if(await post('/api/own',{ref:f.dataset.own,text:t})){const r=await fetch('/api/raw');const n=await r.json();Object.assign(S,n);st.mode='compare';draw()}});
 function fs(){if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen().catch(()=>{})}
-function fold(){document.body.classList.toggle('folded');localStorage.bvFold=document.body.classList.contains('folded')?'1':'';$('#fold').textContent=document.body.classList.contains('folded')?'Show header':'Fold header'}
-$('#fs').onclick=fs;$('#fold').onclick=fold;if(localStorage.bvFold){document.body.classList.add('folded');$('#fold').textContent='Show header'}
+function fold(){document.body.classList.toggle('folded');localStorage.bvFold=document.body.classList.contains('folded')?'1':''}
+$('#fs').onclick=fs;$('#fold').onclick=fold;$('#unfold').onclick=fold;if(localStorage.bvFold)document.body.classList.add('folded');
 document.addEventListener('fullscreenchange',()=>{$('#fs').textContent=document.fullscreenElement?'Exit full screen':'Full screen'});
 document.addEventListener('keydown',e=>{if(e.target.closest&&e.target.closest('textarea,input'))return;const l=L();const k=e.key.toLowerCase();
  if(k==='f')fs();else if(k==='h')fold();else if(k==='j')go(st.line+1);else if(k==='k')go(st.line-1);else if(k==='c'){st.mode=st.mode==='compare'?'cards':'compare';draw()}
@@ -589,7 +590,7 @@ function selfTest() {
   setLiked(side, 'summary', 'v1'); addOwn(side, 'summary', 'Mine 2', { pick: 'like' });
   assert(side.lines[0].liked.length === 2 && !side.lines[0].accepted.includes('v4'), 'likes are separate from picks');
   const cards = renderCards(side);
-  assert(cards.includes('requestFullscreen') && cards.includes('Fold header') && !/\bscore|\brank|\bbest\b|recommend/i.test(cards.replace(/<style[\s\S]*?<\/style>/, '')), 'cards page: full screen, fold, never ranks');
+  assert(cards.includes('requestFullscreen') && cards.includes('Fold header') && cards.includes('id="unfold"') && !/\bscore|\brank|\bbest\b|recommend/i.test(cards.replace(/<style[\s\S]*?<\/style>/, '')), 'cards page: full screen, fold, never ranks');
   const c = compact(side);
   assert(c.total === 3 && c.picked === 1, 'compact counts');
   assert(beadBody(side, 'f').includes('PICKED'), 'bead body lists picks');
