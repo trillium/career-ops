@@ -370,9 +370,9 @@ details{font-size:14px;color:var(--mute);margin:2px 0 8px}details ul{margin:4px 
 .ctl{display:flex;gap:10px;margin-top:18px;align-items:center}.ctl button{font-size:16px;padding:10px 22px}
 .dots{display:flex;gap:6px;margin-top:14px}.dot{width:12px;height:12px;border-radius:50%;border:1px solid var(--mute);cursor:pointer}.dot.cur{outline:2px solid var(--ink);outline-offset:2px}.dot.l{background:var(--like);border-color:var(--like)}.dot.k{background:var(--acc);border-color:var(--acc)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px;width:100%;align-content:start;overflow:auto}
-.cc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:12px}.cc.k{border-color:var(--acc);background:var(--accbg)}.cc .text{font-size:20px;line-height:1.4;flex:1}
+.cc.l{border-color:var(--like);background:var(--likebg)}.grid.all{grid-template-columns:repeat(auto-fill,minmax(340px,1fr));flex:1}.grid.all .cc .text{font-size:18px}.cc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:12px}.cc.k{border-color:var(--acc);background:var(--accbg)}.cc .text{font-size:20px;line-height:1.4;flex:1}
 .cc .row{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--mute)}.cc .row .sp{flex:1}
-.note{color:var(--mute);font-size:14px;margin:6px 0}.vid{font-weight:700;color:var(--ink);font-size:15px}.lid{font-weight:700;color:var(--ink);margin-right:6px}.cc .vid{font-size:18px}
+.note{color:var(--mute);font-size:14px;margin:6px 0}.vid{font-weight:700;color:var(--ink);font-size:15px}.lid{font-weight:800;color:var(--ink);margin-right:8px;font-size:26px;vertical-align:middle}.cc .vid{font-size:18px}
 mark{background:var(--warnbg);color:var(--warn);padding:0 3px;border-radius:3px}
 .own{display:flex;gap:8px;width:100%;max-width:980px;margin-top:16px}.own textarea{flex:1;font:inherit;min-height:42px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
 .keys{font-size:12px;color:var(--mute);text-align:center;margin-top:8px}kbd{border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:11px}
@@ -398,15 +398,11 @@ function chips(){$('#chips').innerHTML=S.lines.map((l,i)=>'<button class="chip'+
  $('#kept').textContent=S.lines.filter(l=>kept(l).length).length+' of '+S.lines.length+' lines kept · on line '+st.line+' (0 to '+(S.lines.length-1)+')'}
 function ctx(l){const c=(l.claims||[]).map(c=>'<li><span class="basis'+(c.basis==='cv.md'?' ok':'')+'">'+(c.basis==='cv.md'?'in cv.md':esc(c.basis))+'</span>'+esc(c.text)+(c.q?' <span class="q">'+esc(c.q)+'</span>':'')+'</li>').join('');
  return '<div class="ctx"><button data-line="-1" title="Previous line (K)">‹ Line</button><div class="w"><div class="where"><span class="lid">Line '+st.line+(l.ref==='summary'?' · Summary':'')+'</span> '+esc(l.where)+'</div><div class="now"><span class="lbl">On the résumé now</span>'+mk(l.source)+'</div>'+(c?'<details><summary>Facts this line leans on</summary><ul>'+c+'</ul></details>':'')+'</div><button data-line="1" title="Next line (J)">Line ›</button></div>'
- +'<div class="tabs"><button data-mode="cards" class="'+(st.mode==='cards'?'sel':'')+'">Cards ('+l.versions.length+')</button><button data-mode="compare" class="'+(st.mode==='compare'?'sel':'')+'">Compare liked ('+liked(l).length+')</button></div>'}
+ +'<div class="tabs"><button data-mode="cards" class="'+(st.mode==='cards'?'sel':'')+'">All versions ('+l.versions.length+')</button><button data-mode="compare" class="'+(st.mode==='compare'?'sel':'')+'">Compare liked ('+liked(l).length+')</button></div>'}
 function cards(l){if(!l.versions.length)return '<div class="stage"><p class="note">No versions yet for this line.</p></div>';
- st.v=Math.max(0,Math.min(st.v,l.versions.length));
- if(st.v===l.versions.length)return '<div class="stage"><div class="big"><div class="text">That\\'s all '+l.versions.length+' versions. You liked '+liked(l).length+'.</div><div class="ctl"><button data-mode="compare">Compare liked</button><button data-v="0">Start over</button><button data-line="1">Next line ›</button></div></div>'+own(l)+'</div>';
- const v=l.versions[st.v];const on=liked(l).includes(v.id);
- const dots=l.versions.map((x,i)=>'<span class="dot'+(i===st.v?' cur':'')+(kept(l).includes(x.id)?' k':liked(l).includes(x.id)?' l':'')+'" data-v="'+i+'"></span>').join('');
- return '<div class="stage"><div class="big'+(on?' liked':'')+'"><div class="cardmeta"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span>'+(st.v+1)+' of '+l.versions.length+'</span><span>'+v.text.length+' chars</span>'+(kept(l).includes(v.id)?'<span style="color:var(--acc)">kept</span>':'')+'</div><div class="text">'+mk(v.text)+'</div></div>'
- +'<div class="ctl"><button data-v="'+(st.v-1)+'"'+(st.v?'':' disabled')+'>← Back</button><button data-pass>Pass →</button><button data-like="'+v.id+'" class="'+(on?'on':'')+'">'+(on?'♥ Liked':'♡ Like')+'</button></div><div class="dots">'+dots+'</div>'
- +'<div class="keys"><kbd>L</kbd> like · <kbd>→</kbd> pass · <kbd>←</kbd> back · <kbd>C</kbd> compare · <kbd>J</kbd>/<kbd>K</kbd> next/previous line · <kbd>F</kbd> full screen · <kbd>H</kbd> fold header</div>'+own(l)+'</div>'}
+ return '<div class="grid all">'+l.versions.map(v=>{const on=liked(l).includes(v.id),k=kept(l).includes(v.id);
+  return '<div class="cc'+(k?' k':on?' l':'')+'"><div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span></div><div class="text">'+mk(v.text)+'</div><div class="row"><span class="sp"></span><button data-like="'+v.id+'" class="'+(on?'on':'')+'">'+(on?'♥ Liked':'♡ Like')+'</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button></div></div>'}).join('')+'</div>'
+ +'<div class="keys"><kbd>1</kbd>–<kbd>9</kbd> like that version · <kbd>C</kbd> compare liked · <kbd>J</kbd>/<kbd>K</kbd> next/previous line · <kbd>F</kbd> full screen · <kbd>H</kbd> fold header</div>'+own(l)}
 function own(l){return '<form class="own" data-own="'+esc(l.ref)+'"><textarea placeholder="Or write your own wording. It joins your liked cards."></textarea><button>Add mine</button></form>'}
 function compare(l){const ids=liked(l);if(!ids.length)return '<div class="stage"><p class="note">Nothing liked on this line yet. Go through the cards and Like the ones worth a second look.</p><button data-mode="cards">Back to cards</button></div>';
  const pages=Math.ceil(ids.length/4);st.page=Math.min(st.page,pages-1);const shown=ids.slice(st.page*4,st.page*4+4).map(id=>l.versions.find(v=>v.id===id)).filter(Boolean);
@@ -416,7 +412,7 @@ function draw(){const l=L();chips();$('#app').innerHTML=ctx(l)+(st.mode==='compa
 document.addEventListener('click',async e=>{const t=e.target.closest('button,.dot');if(!t)return;const d=t.dataset;
  if(d.go!==undefined)return go(+d.go);if(d.line)return go(st.line+ +d.line);if(d.mode){st.mode=d.mode;return draw()}
  if(d.v!==undefined){st.v=+d.v;return draw()}if(d.pass!==undefined){st.v++;return draw()}
- if(d.like){const on=await toggleLike(d.like);if(on){st.v++;draw()}return}
+ if(d.like)return toggleLike(d.like);
  if(d.keep)return toggleKeep(d.keep);if(d.drop)return toggleLike(d.drop);if(d.page){st.page=Math.max(0,st.page+ +d.page);return draw()}});
 document.addEventListener('submit',async e=>{e.preventDefault();const f=e.target;const t=f.querySelector('textarea').value.trim();if(!t)return;
  if(await post('/api/own',{ref:f.dataset.own,text:t})){const r=await fetch('/api/raw');const n=await r.json();Object.assign(S,n);st.mode='compare';draw()}});
@@ -426,8 +422,8 @@ $('#fs').onclick=fs;$('#fold').onclick=fold;$('#unfold').onclick=fold;if(localSt
 document.addEventListener('fullscreenchange',()=>{$('#fs').textContent=document.fullscreenElement?'Exit full screen':'Full screen'});
 document.addEventListener('keydown',e=>{if(e.target.closest&&e.target.closest('textarea,input'))return;const l=L();const k=e.key.toLowerCase();
  if(k==='f')fs();else if(k==='h')fold();else if(k==='j')go(st.line+1);else if(k==='k')go(st.line-1);else if(k==='c'){st.mode=st.mode==='compare'?'cards':'compare';draw()}
- else if(st.mode==='cards'&&k==='arrowright'){st.v=Math.min(st.v+1,l.versions.length);draw()}else if(st.mode==='cards'&&k==='arrowleft'){st.v=Math.max(0,st.v-1);draw()}
- else if(st.mode==='cards'&&k==='l'&&l.versions[st.v]){toggleLike(l.versions[st.v].id).then(on=>{if(on){st.v++;draw()}})}});
+ else if(/^[1-9]$/.test(k)){const v=l.versions.find(x=>x.id==='v'+k);if(v)toggleLike(v.id)}
+ else if(k==='arrowright')go(st.line+1);else if(k==='arrowleft')go(st.line-1);});
 let seen=S.updated;
 setInterval(async()=>{try{const r=await fetch('/api/raw');if(!r.ok)return;const n=await r.json();if(n.updated===seen)return;seen=n.updated;
  const jump=n.last_update&&n.last_update.at!==(S.last_update&&S.last_update.at)?n.last_update.lines.at(-1):null;Object.assign(S,n);
