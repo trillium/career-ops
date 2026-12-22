@@ -20,8 +20,13 @@
  *   Prints failures, labels/notes the failing beads (unless --no-sync), exit 1 if any fail.
  */
 
-import * as yaml from 'js-yaml';
+import { loadYaml } from './lib/yaml-document.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
+
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node bead-typecheck.mjs <resume-id> [payload.json] [--no-sync]\n\n  --help  Show this help');
+  process.exit(0);
+}
 
 export const FAIL_LABEL = 'does-not-pass-type-check';
 export const NOTE_MARK = 'TYPE CHECK:';
@@ -62,7 +67,7 @@ export function fixBead(role, bead) {
 }
 
 const parse = (text) => {
-  try { return { value: yaml.load(text) }; } catch (e) { return { error: String(e.message ?? e).split('\n')[0] }; }
+  try { return { value: loadYaml(text) }; } catch (e) { return { error: String(e.message ?? e).split('\n')[0] }; }
 };
 
 export function checkBead(role, bead) {

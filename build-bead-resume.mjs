@@ -34,6 +34,13 @@ import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { classifyBead, readStore } from './resume-beads.mjs';
+import { isMainModule } from './lib/is-main-module.mjs';
+import { getCareerOpsRoot } from './path-resolver.mjs';
+
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node build-bead-resume.mjs <resume-id> [options]\n\n  --help  Show this help');
+  process.exit(0);
+}
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const DATA_PY = join(ROOT, 'local', 'resume-beads', 'resume-data.py');
@@ -185,7 +192,7 @@ async function main(argv) {
   const draft = model.unconfirmed > 0;
   const date = new Date().toISOString().slice(0, 10);
   const base = `${draft ? 'DRAFT_' : ''}${(data.header?.name || 'Resume').replace(/\s+/g, '_')}_Resume_${id}_${date}`;
-  const dir = join(ROOT, 'output', 'resumes');
+  const dir = join(getCareerOpsRoot(), 'output', 'resumes');
   mkdirSync(dir, { recursive: true });
 
   const html = renderHtml(data, model, id);
@@ -211,6 +218,6 @@ async function main(argv) {
   return 0;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

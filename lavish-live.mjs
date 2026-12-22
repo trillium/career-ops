@@ -44,6 +44,11 @@ import { loadCorpus, mapPayload, toggleConfirm } from './resume-beads.mjs';
 import { STORES } from './payload-beads.mjs';
 import { TREE_CSS, TREE_JS, buildTree, syncTypeLabels, typecheckResume, loadResumeBead, manifestSummaryBead, manifestExperienceBeads, renderTree } from './bead-tree.mjs';
 
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node lavish-live.mjs <payload.json> [--port=4391] [--out=.lavish] [--resume=<resume-bead-id>] [--no-open]\n\n  --help  Show this help');
+  process.exit(0);
+}
+
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const HTMX_SRC = join(ROOT, 'lib', 'vendor', 'htmx-2.0.4.min.js');
 const HTMX_NAME = 'htmx.min.js';

@@ -32,6 +32,13 @@ import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
+import { isMainModule } from './lib/is-main-module.mjs';
+import { getCareerOpsRoot } from './path-resolver.mjs';
+
+if (isMainModule(import.meta.url) && process.argv.slice(2).some((a) => a === '--help' || a === '-h')) {
+  console.log('Usage: node beads-to-cv.mjs <resume-id> [--draft] [--write]\n\n  --help  Show this help');
+  process.exit(0);
+}
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const TOOLS = join(ROOT, 'local', 'resume-beads');
@@ -113,9 +120,9 @@ function main() {
     ? `<!-- GENERATED from bead ${id} by beads-to-cv.mjs. Edit the beads, not this file. -->\n\n`
     : `<!-- DRAFT: gate FAILED for ${id}; contains unconfirmed beads. Do not send. -->\n\n`;
 
-  mkdirSync(join(ROOT, 'output'), { recursive: true });
-  const mdPath = join(ROOT, 'output', 'cv.from-beads.md');
-  const sidePath = join(ROOT, 'output', 'cv.beads.json');
+  mkdirSync(join(getCareerOpsRoot(), 'output'), { recursive: true });
+  const mdPath = join(getCareerOpsRoot(), 'output', 'cv.from-beads.md');
+  const sidePath = join(getCareerOpsRoot(), 'output', 'cv.beads.json');
   writeFileSync(mdPath, banner + markdown);
   writeFileSync(sidePath, JSON.stringify({ resume: id, gated, beads: sidecar }, null, 2) + '\n');
   console.log(`✓ ${mdPath}\n✓ ${sidePath} (${Object.keys(sidecar).length} bullets mapped)`);
@@ -125,7 +132,7 @@ function main() {
       console.error('✗ --write refused: gate did not pass');
       return 5;
     }
-    const cv = join(ROOT, 'cv.md');
+    const cv = join(getCareerOpsRoot(), 'cv.md');
     if (existsSync(cv)) copyFileSync(cv, `${cv}.bak`);
     writeFileSync(cv, banner + markdown);
     console.log(`✓ cv.md replaced (backup: cv.md.bak)`);
@@ -133,4 +140,4 @@ function main() {
   return 0;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) process.exit(main());
+if (isMainModule(import.meta.url)) process.exit(main());

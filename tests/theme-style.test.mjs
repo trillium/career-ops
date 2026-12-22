@@ -225,6 +225,7 @@ try {
     const ROOT_DECLARED = {
       'templates/cv-template.html': true,
       'templates/cv-template.compact.html': true,
+      'templates/cv-template.compact-mid.html': true,
       'templates/cv-template.executive.html': true,
       'templates/cv-template.jake.html': true,
       'templates/cv-template.leadership.html': true,

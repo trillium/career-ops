@@ -20,6 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { isMainModule } from './lib/is-main-module.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -85,6 +86,6 @@ function main() {
   console.log(o.dryRun ? 'dry run: nothing written' : `gog-replies: ${added} candidate(s) appended; run reply-watch to classify`);
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   try { main(); } catch (e) { console.error(`gog-replies: ${e.message}`); process.exit(1); }
 }
