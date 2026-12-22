@@ -89,7 +89,8 @@
     "serve:dashboard": "cd dashboard && go run .",
     "postinstall": "node -e \"process.exit(['','0','false'].includes((process.env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD||'').toLowerCase())?1:0)\" || npx playwright install chromium || npx playwright install chromium",
     "manifesto": "node manifesto.mjs",
-    "resume:ts:sync": "bun resume-yaml.mjs sync-payload output/payload-tailscale-ai-enablement.json --resume=resumes-f3m"
+    "resume:ts:sync": "bun resume-yaml.mjs sync-payload output/payload-tailscale-ai-enablement.json --resume=resumes-f3m",
+    "bullets": "node bullet-versions.mjs"
   },
   "keywords": [
     "ai",
