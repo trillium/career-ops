@@ -55,7 +55,7 @@ import { tmpdir } from 'os';
 import { promisify } from 'util';
 import { fileURLToPath, pathToFileURL } from 'url';
 import * as yaml from 'js-yaml';
-import { pass, fail, warn, run, runAcrossUtcDay, runAcrossLocalDay, lastRunFailure, formatRunFailure, fileExists, finish, results, linkNodeModules, ROOT, QUICK, NODE, DEFAULT_SCRIPT_TIMEOUT_MS, getBash, toBashPath, hermeticGitEnv } from './tests/helpers.mjs';
+import { pass, fail, warn, run, runAcrossUtcDay, runAcrossLocalDay, lastRunFailure, formatRunFailure, fileExists, finish, results, linkNodeModules, ROOT, QUICK, NODE, DEFAULT_SCRIPT_TIMEOUT_MS, NODE_TEST_BUDGET_FACTOR, getBash, toBashPath, hermeticGitEnv } from './tests/helpers.mjs';
 import { flagValue, hasFlag } from './lib/cli-flags.mjs';
 import { collectMjsFiles, isNestedCheckout, isUnderNestedCheckout } from './lib/mjs-files.mjs';
 import { SCRATCH_PREFIX, isScratchDir, markScratchOwner, sweepScratchDirs } from './lib/scratch-dirs.mjs';
@@ -216,10 +216,14 @@ async function runDiscovered(filter = null) {
     // counters. Importing them is what loses the result, so this cannot be
     // fixed in finish(); it has to happen where the suite is invoked.
     if (/from ['"]node:test['"]/.test(src)) {
-      const out = run(NODE, ['--test', f]);
+      const budgetMs = DEFAULT_SCRIPT_TIMEOUT_MS * NODE_TEST_BUDGET_FACTOR;
+      const out = run(NODE, ['--test', f], { timeout: budgetMs });
       if (out === null) {
         const detail = lastRunFailure();
-        fail(`${rel} — node:test suite failed (exit ${detail?.status ?? '?'})`);
+        // `node --test` answers the budget's SIGTERM with exit 1 and no output,
+        // so only the error code tells a killed suite from a failed assertion.
+        const how = detail?.code === 'ETIMEDOUT' ? `killed after ${budgetMs / 1000}s` : `exit ${detail?.status ?? '?'}`;
+        fail(`${rel} — node:test suite failed (${how})`);
         // Surface the runner's own summary; a bare "failed" is not actionable.
         const tail = (detail?.stderr || detail?.stdout || '').split('\n').filter(Boolean).slice(-12);
         for (const line of tail) console.log(`      ${line}`);

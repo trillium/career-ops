@@ -48,6 +48,15 @@ export const rmSync = (target, opts = {}) => _rmSync(target, { maxRetries: 10, r
  */
 export const DEFAULT_SCRIPT_TIMEOUT_MS = 30_000;
 
+/**
+ * How many times DEFAULT_SCRIPT_TIMEOUT_MS test-all.mjs gives a `node:test`
+ * suite. Those suites spawn a child process per test, so their time follows the
+ * machine's process-start cost: tests/cli-flag-validation.test.mjs took 6s on
+ * ubuntu-latest and 9s on windows-latest, but 18s on macos-15-intel and past
+ * 30s on the next run there, where the bare script budget killed it.
+ */
+export const NODE_TEST_BUDGET_FACTOR = 4;
+
 let passed = 0;
 let failed = 0;
 let warnings = 0;
@@ -226,6 +235,7 @@ export function run(cmd, args = [], opts = {}) {
     lastFailure = {
       status: e?.status ?? null,
       signal: e?.signal ?? null,
+      code: e?.code ?? null,
       stdout: e?.stdout == null ? '' : String(e.stdout),
       stderr: e?.stderr == null ? '' : String(e.stderr),
     };
@@ -243,7 +253,7 @@ let lastFailure = null;
  * Cleared by a successful run so a stale record is never attributed to a later
  * command. The suite is sequential, so "most recent" is unambiguous.
  *
- * @returns {{status: number|null, signal: string|null, stdout: string, stderr: string}|null}
+ * @returns {{status: number|null, signal: string|null, code: string|null, stdout: string, stderr: string}|null}
  */
 export function lastRunFailure() {
   return lastFailure;
