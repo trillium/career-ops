@@ -61,11 +61,26 @@ async function proxyFor(url) {
   // method the installed undici 6 agent requires, so every proxied request
   // failed with "invalid onError method". A fetch and agent from one package
   // always agree, whichever Node runs them.
-  const { EnvHttpProxyAgent, fetch: proxyFetch } = await import('undici').catch((cause) => {
+  const { EnvHttpProxyAgent, Pool, fetch: proxyFetch } = await import('undici').catch((cause) => {
     throw new Error('Trusted proxy egress requires undici; run npm install in the career-ops directory, then retry.', { cause });
   });
   if (signature !== proxySignature) {
-    proxyAgent = new EnvHttpProxyAgent({ httpProxy, httpsProxy, noProxy });
+    // undici gives the proxy's host as the TLS server name even when it is an
+    // IP address (nodejs/undici#6144). TLS allows only host names there: Node 26
+    // throws ERR_INVALID_ARG_VALUE for an IPv4 address, and a bracketed IPv6
+    // address fails the certificate check on every Node. `proxyTls.servername`
+    // cannot clear it, since an empty value falls back to the same host.
+    // Without a name the connector derives one from the proxy's own host: it
+    // sends a host name, sends nothing for an IP address, and the certificate
+    // must match that host in both cases.
+    proxyAgent = new EnvHttpProxyAgent({
+      httpProxy,
+      httpsProxy,
+      noProxy,
+      clientFactory: (origin, { connect }) => new Pool(origin, {
+        connect: (options, callback) => connect({ ...options, servername: undefined }, callback),
+      }),
+    });
     proxySignature = signature;
   }
   return { dispatcher: proxyAgent, proxyFetch, proxyHost };

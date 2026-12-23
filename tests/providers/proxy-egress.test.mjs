@@ -2,12 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import { fetchText, fetchResponse } from '../../providers/_http.mjs';
 
-async function listening(server) {
-  server.listen(0, '127.0.0.1');
+async function listening(server, host = '127.0.0.1') {
+  server.listen(0, host.replace(/^\[|\]$/g, ''));
   await new Promise((resolve) => server.once('listening', resolve));
-  return `http://127.0.0.1:${server.address().port}`;
+  return `http://${host}:${server.address().port}`;
 }
 
 async function withProxyEnv(values, run) {
@@ -155,8 +156,6 @@ test('credential-bearing HTTPS proxies remain available to provider requests', a
   // show where the request went and how: a TLS handshake record (0x16) means
   // the request was routed to the HTTPS proxy, not refused for carrying
   // credentials, and that the CONNECT with its credentials travels encrypted.
-  // The proxy is named localhost, not 127.0.0.1: undici 6 sends the proxy's
-  // host as the TLS server name, which Node 26 refuses for an IP address.
   const firstBytes = [];
   const proxy = net.createServer((socket) => {
     socket.once('data', (chunk) => { firstBytes.push(chunk); socket.destroy(); });
@@ -170,6 +169,32 @@ test('credential-bearing HTTPS proxies remain available to provider requests', a
     assert.equal(firstBytes[0][0], 0x16);
   } finally { proxy.close(); }
 });
+
+const hasIPv6Loopback = Object.values(os.networkInterfaces()).flat().some(({ address }) => address === '::1');
+for (const host of ['127.0.0.1', '[::1]']) {
+  test(`an HTTPS proxy given by IP address is reached without naming that address in the TLS handshake (${host})`, {
+    skip: host === '[::1]' && !hasIPv6Loopback && 'no IPv6 loopback on this machine',
+  }, async () => {
+    // nodejs/undici#6144: undici names the proxy's host in the ClientHello, where
+    // it is readable as plain text. For an IPv4 address Node 26 throws before
+    // connecting, so the proxy receives nothing; older Node sends it. A bracketed
+    // IPv6 address is sent by every Node. Asserting both the handshake and the
+    // missing address makes this fail on any Node version.
+    const firstBytes = [];
+    const proxy = net.createServer((socket) => {
+      socket.once('data', (chunk) => { firstBytes.push(chunk); socket.destroy(); });
+    });
+    const proxyUrl = (await listening(proxy, host)).replace('http:', 'https:');
+    try {
+      await withProxyEnv({ CAREER_OPS_TRUST_PROXY_EGRESS: '1', HTTPS_PROXY: proxyUrl }, async () => {
+        await assert.rejects(fetchText('https://public.example/', { timeoutMs: 2000 }));
+      });
+      assert.equal(firstBytes.length, 1);
+      assert.equal(firstBytes[0][0], 0x16);
+      assert.ok(!firstBytes[0].includes(host), 'the ClientHello names the proxy IP address');
+    } finally { proxy.close(); }
+  });
+}
 
 test('proxied provider requests do not depend on the global fetch', async () => {
   // Node's global fetch bundles its own undici, which need not match the
