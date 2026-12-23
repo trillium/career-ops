@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { fetchText, fetchResponse } from '../../providers/_http.mjs';
 
 async function listening(server) {
@@ -150,16 +151,45 @@ test('credential-bearing HTTP proxies are rejected without exposing their creden
 });
 
 test('credential-bearing HTTPS proxies remain available to provider requests', async () => {
+  // A plain TCP listener stands in for the proxy. The first bytes it receives
+  // show where the request went and how: a TLS handshake record (0x16) means
+  // the request was routed to the HTTPS proxy, not refused for carrying
+  // credentials, and that the CONNECT with its credentials travels encrypted.
+  // The proxy is named localhost, not 127.0.0.1: undici 6 sends the proxy's
+  // host as the TLS server name, which Node 26 refuses for an IP address.
+  const firstBytes = [];
+  const proxy = net.createServer((socket) => {
+    socket.once('data', (chunk) => { firstBytes.push(chunk); socket.destroy(); });
+  });
+  const { port } = new URL(await listening(proxy));
+  try {
+    await withProxyEnv({ CAREER_OPS_TRUST_PROXY_EGRESS: '1', HTTPS_PROXY: `https://user:secret@localhost:${port}` }, async () => {
+      await assert.rejects(fetchText('https://public.example/', { timeoutMs: 2000 }));
+    });
+    assert.equal(firstBytes.length, 1);
+    assert.equal(firstBytes[0][0], 0x16);
+  } finally { proxy.close(); }
+});
+
+test('proxied provider requests do not depend on the global fetch', async () => {
+  // Node's global fetch bundles its own undici, which need not match the
+  // installed undici that builds the proxy agent: on Node 26 the pair failed
+  // every proxied request with "invalid onError method". Making the global
+  // fetch unusable reproduces that mismatch on any Node version.
+  const proxy = http.createServer();
+  proxy.on('connect', (_req, socket) => {
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nPROXIED!'));
+  });
+  const proxyUrl = await listening(proxy);
   const originalFetch = globalThis.fetch;
   try {
-    globalThis.fetch = async (_url, options) => {
-      assert.ok(options.dispatcher);
-      return new Response('TLS PROXY CONFIGURED');
-    };
-    await withProxyEnv({ CAREER_OPS_TRUST_PROXY_EGRESS: '1', HTTPS_PROXY: 'https://user:secret@proxy.example:3128' }, async () => {
-      assert.equal(await fetchText('https://public.example/'), 'TLS PROXY CONFIGURED');
+    globalThis.fetch = async () => { throw new Error('the global fetch carried a proxied provider request'); };
+    await withProxyEnv({ CAREER_OPS_TRUST_PROXY_EGRESS: '1', HTTP_PROXY: proxyUrl }, async () => {
+      assert.equal(await fetchText('http://unresolvable.invalid/job'), 'PROXIED!');
     });
   } finally {
     globalThis.fetch = originalFetch;
+    proxy.close();
   }
 });
