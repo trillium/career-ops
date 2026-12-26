@@ -1,0 +1,36 @@
+name: tmp macos full probe
+on:
+  push:
+    branches: [tmp/macos-full-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+      - run: npm install --ignore-scripts
+      - name: Run the full quick gate with exit tracing
+        run: |
+          date -u +%H:%M:%S; sysctl hw.memsize hw.ncpu
+          (vm_stat | head -3; date -u +%H:%M:%S) > "$RUNNER_TEMP/mem-before.txt"
+          NODE_OPTIONS=--trace-exit node test-all.mjs --quick > "$RUNNER_TEMP/out.txt" 2> "$RUNNER_TEMP/err.txt"
+          rc=$?
+          date -u +%H:%M:%S
+          echo "exit=$rc"
+          wc -l "$RUNNER_TEMP/out.txt" "$RUNNER_TEMP/err.txt"
+          echo "--- stderr lines mentioning exit, kill, signal, crash, budget"
+          grep -iE "exit|kill|signal|crash|budget|timed|SIG|memory|heap" "$RUNNER_TEMP/err.txt" | head -60
+          echo "--- stdout lines not passing"
+          grep -vE "✅|syntax OK" "$RUNNER_TEMP/out.txt" | tail -80
+          echo "--- stdout last 40"; tail -40 "$RUNNER_TEMP/out.txt"
+          echo "--- memory"; cat "$RUNNER_TEMP/mem-before.txt"; vm_stat | head -3
+          echo "--- jetsam or kills in the system log"
+          log show --last 20m --predicate 'eventMessage CONTAINS[c] "jetsam" OR eventMessage CONTAINS[c] "memorystatus"' 2>/dev/null | tail -20 || true
+          exit $rc
