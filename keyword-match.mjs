@@ -440,14 +440,9 @@ export function archivedJdText(reportText, root) {
  * @returns {string} Visible text.
  */
 export function htmlToText(html) {
-  return String(html || '')
-    // Strip comments first so a comment can't shelter a tag from the strips below.
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    // Match the full opening tag (incl. attributes) before the lazy body, and
-    // tolerate whitespace in the closing tag — a stricter filter CodeQL accepts.
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
+  // Tags are removed by a character walk, not a pattern: a regex that matches
+  // a tag can stop midway through one, and CodeQL flags that shape.
+  return stripTagsWalk(String(html || ''))
     .replace(/&nbsp;/gi, ' ')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
@@ -458,6 +453,52 @@ export function htmlToText(html) {
     .replace(/&amp;/gi, '&')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/**
+ * Replace comments, script and style blocks and tags with a space. A `<` with
+ * no closing `>` after it is kept as text, the way the old pattern left it.
+ * @param {string} s
+ * @returns {string}
+ */
+function stripTagsWalk(s) {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] !== '<') {
+      out += s[i];
+      i += 1;
+      continue;
+    }
+    if (s.startsWith('<!--', i)) {
+      const end = s.indexOf('-->', i + 4);
+      if (end !== -1) {
+        i = end + 3;
+        out += ' ';
+        continue;
+      }
+    }
+    const name = /^<([a-z]*)/i.exec(s.slice(i, i + 16))?.[1].toLowerCase() ?? '';
+    if (name === 'script' || name === 'style') {
+      const closeRe = new RegExp(`</${name}\\s*>`, 'gi');
+      closeRe.lastIndex = i;
+      const close = closeRe.exec(s);
+      if (close) {
+        i = close.index + close[0].length;
+        out += ' ';
+        continue;
+      }
+    }
+    const gt = s.indexOf('>', i + 2);
+    if (gt === -1) {
+      out += s[i];
+      i += 1;
+      continue;
+    }
+    i = gt + 1;
+    out += ' ';
+  }
+  return out;
 }
 
 /**
