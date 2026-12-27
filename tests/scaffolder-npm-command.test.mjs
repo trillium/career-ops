@@ -26,12 +26,13 @@ check('Windows under npx runs npm-cli.js with the current Node, never npm.cmd',
   { file: NODE_EXE, args: [NPM_CLI, 'install'] });
 
 check('Windows without npm_execpath falls back to one fixed cmd.exe command line',
-  npmCommand(['install'], { platform: 'win32', env: { ComSpec: 'C:\\Windows\\system32\\cmd.exe' } }),
-  { file: 'C:\\Windows\\system32\\cmd.exe', args: ['/d', '/s', '/c', 'npm install'] });
+  npmCommand(['install'], { platform: 'win32', env: {} }),
+  { file: 'C:\\Windows\\System32\\cmd.exe', args: ['/d', '/s', '/c', 'npm install'] });
 
-check('Windows with no ComSpec still finds cmd.exe',
-  npmCommand(['install'], { platform: 'win32', env: {} }).file,
-  'cmd.exe');
+// ComSpec is an environment value; it must not pick the program that runs.
+check('Windows fallback ignores ComSpec and runs the system cmd.exe',
+  npmCommand(['install'], { platform: 'win32', env: { ComSpec: 'C:\\evil\\run.exe' } }).file,
+  'C:\\Windows\\System32\\cmd.exe');
 
 // pnpm dlx / bunx also set npm_execpath, to their own binary: running that as
 // "npm" would install with a different package manager.

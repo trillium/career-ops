@@ -17,6 +17,8 @@
 
 const SAFE_ARG = /^[\w.@=:/-]+$/;
 const NPM_CLI_JS = /[\\/]npm-cli\.(?:c|m)?js$/i;
+// The Windows system shell. Assumes Windows is installed on C:, the default.
+const CMD_EXE = "C:\\Windows\\System32\\cmd.exe";
 
 /**
  * Returns `{ file, args }` for execFileSync/spawnSync to run `npm <npmArgs>`.
@@ -37,6 +39,8 @@ export function npmCommand(npmArgs, {
   const npmCli = env.npm_execpath;
   if (npmCli && NPM_CLI_JS.test(npmCli)) return { file: execPath, args: [npmCli, ...npmArgs] };
 
-  // /d skips AutoRun commands, /s keeps the quoted command line intact.
-  return { file: env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c", ["npm", ...npmArgs].join(" ")] };
+  // /d skips AutoRun commands, /s keeps the quoted command line intact. The
+  // program is fixed, not read from ComSpec: an environment value must not
+  // choose the program that runs (CodeQL js/shell-command-injection-from-environment).
+  return { file: CMD_EXE, args: ["/d", "/s", "/c", ["npm", ...npmArgs].join(" ")] };
 }
