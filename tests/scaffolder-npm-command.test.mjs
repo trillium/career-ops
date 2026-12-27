@@ -26,12 +26,13 @@ check('Windows under npx runs npm-cli.js with the current Node, never npm.cmd',
   { file: NODE_EXE, args: [NPM_CLI, 'install'] });
 
 check('Windows without npm_execpath falls back to one fixed cmd.exe command line',
-  npmCommand(['install'], { platform: 'win32', env: { ComSpec: 'C:\\Windows\\system32\\cmd.exe' } }),
-  { file: 'C:\\Windows\\system32\\cmd.exe', args: ['/d', '/s', '/c', 'npm install'] });
+  npmCommand(['install'], { platform: 'win32', env: {} }),
+  { file: 'C:\\Windows\\System32\\cmd.exe', args: ['/d', '/s', '/c', 'npm install'] });
 
-check('Windows with no ComSpec still finds cmd.exe',
-  npmCommand(['install'], { platform: 'win32', env: {} }).file,
-  'cmd.exe');
+// ComSpec is an environment value; it must not pick the program that runs.
+check('Windows fallback ignores ComSpec and runs the system cmd.exe',
+  npmCommand(['install'], { platform: 'win32', env: { ComSpec: 'C:\\evil\\run.exe' } }).file,
+  'C:\\Windows\\System32\\cmd.exe');
 
 // pnpm dlx / bunx also set npm_execpath, to their own binary: running that as
 // "npm" would install with a different package manager.
@@ -49,6 +50,18 @@ for (const bad of ['install & calc', 'a|b', '"x"', '%PATH%', '']) {
   } catch {
     pass(`npmCommand refuses ${JSON.stringify(bad)}`);
   }
+}
+
+// 0. The usage text must name the package that is actually published. It said
+//    `npx career-ops init`, and "career-ops" (unscoped) is not ours on npm: a
+//    user copying the tool's own instruction would run whatever sits there.
+{
+  const pkgName = JSON.parse(readFileSync(join(ROOT, 'scaffolder/package.json'), 'utf-8')).name;
+  const usage = readFileSync(join(ROOT, 'scaffolder/bin/cli.mjs'), 'utf-8');
+  if (usage.includes(`npx ${pkgName} init`)) pass(`usage text says npx ${pkgName} init`);
+  else fail(`usage text does not name the published package (${pkgName})`);
+  if (/npx career-ops\b/.test(usage)) fail('usage text still tells users to run the unscoped `npx career-ops`');
+  else pass('usage text never names the unscoped package');
 }
 
 // 3. The published package must ship every module cli.mjs imports, or
