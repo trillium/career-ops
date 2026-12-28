@@ -99,6 +99,8 @@ The bullets above are the rules. `templates/ats-rules.yml` is the same rules as 
 
 ## Recruiter Review Gates
 
+To review a tailored résumé with the person, follow `docs/RESUME_REVIEW.md`.
+
 - The summary should answer: "What role is this person targeting, and why this one?"
 - The first screen should show 1-2 proof points that map to the JD's highest-risk requirements.
 - Bullets should emphasize outcomes, systems, users, or business effects rather than task history.
