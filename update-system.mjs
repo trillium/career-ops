@@ -268,6 +268,7 @@ const SYSTEM_PATHS = [
   'lib/resume-data.mjs',
   'lib/resume-layout.mjs',
   'resume-show.mjs',
+  'resume-text.mjs',
   'lib/page-format.mjs',
   'scan-hn.mjs',
   'scripts/check-syntax.mjs',
