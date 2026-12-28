@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync } from 'fs';
 import { resolve } from 'path';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { localToday } from './lib/local-today.mjs';
+import { verifyFacts } from './verify-cv-facts.mjs';
 
 export const APPLICATION_ANSWERS_HEADING = '## Application Answers';
 
@@ -458,6 +459,59 @@ export function parseDraftAnswersBlockH(reportText) {
   return { freeText };
 }
 
+// ---------------------------------------------------------------------------
+// Fact gate. The CV, LaTeX and cover-letter generators all run verifyFacts
+// before they produce anything, but the answers written into an application
+// form are read by the same employer and were saved with no check at all. An
+// invented metric in "Tell us about a project you led" is as misleading as one
+// in a CV bullet, so the save path runs the same shared gate.
+//
+// Scope: the free-text ANSWERS only.
+//   - Not the questions. They are the employer's words ("How would you serve
+//     our 10M users?") and say nothing about the candidate.
+//   - Not selections or other field values. Those are logistics — expected
+//     salary, notice period, "100% remote", start date — that no cv.md
+//     contains, so gating them would block nearly every save and train callers
+//     to reach for --force, which defeats the gate where it matters.
+// ---------------------------------------------------------------------------
+
+/**
+ * The candidate-authored prose the fact gate reads: every free-text answer,
+ * one paragraph each, without the employer's questions.
+ * @param {object} snapshot Raw or normalized answers snapshot.
+ * @returns {string}
+ */
+export function applicationAnswersFactText(snapshot = {}) {
+  const normalized = normalizeApplicationAnswersSnapshot(snapshot);
+  return normalized.freeText
+    .map((entry) => valueText(pick(entry, ['answer', 'response', 'value', 'text'])))
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+/**
+ * Run the shared CV fact gate over the free-text answers.
+ * Options pass straight to verifyFacts (sourcePaths, configPath, cwd).
+ * @returns {ReturnType<typeof verifyFacts> & {checked: boolean}}
+ *   `checked` is false when there was no free-text answer to read.
+ */
+export function checkApplicationAnswers(snapshot = {}, options = {}) {
+  const text = applicationAnswersFactText(snapshot);
+  if (!text.trim()) {
+    return { verdict: 'pass', invented: [], unsupportedFacts: [], forbidden: [], warnings: [], coverage: null, configMissing: false, checked: false };
+  }
+  return { ...verifyFacts(text, options), checked: true };
+}
+
+/** One line per blocking finding, in the wording assertFacts uses. */
+export function describeFactFindings(result) {
+  const details = [];
+  if (result.invented?.length) details.push(`metric-like claims absent from sources: ${result.invented.join(', ')}`);
+  if (result.unsupportedFacts?.length) details.push(`non-metric facts absent from sources: ${result.unsupportedFacts.map(({ kind, value }) => `${kind}=${value}`).join(', ')}`);
+  if (result.forbidden?.length) details.push(`forbidden phrases found: ${result.forbidden.join(', ')}`);
+  return details;
+}
+
 export function upsertApplicationAnswersSection(reportText, snapshot = {}) {
   const report = String(reportText ?? '').replace(/\r\n/g, '\n');
   const section = formatApplicationAnswersSection(snapshot).trimEnd();
@@ -485,6 +539,7 @@ function parseArgs(argv) {
     else if (arg === '--read') args.read = true;
     else if (arg === '--read-draft') args.readDraft = true;
     else if (arg === '--strict') args.strict = true;
+    else if (arg === '--force') args.force = true;
     else if (arg.startsWith('--')) {
       const value = argv[i + 1];
       if (!value || value.startsWith('--')) {
@@ -499,11 +554,17 @@ function parseArgs(argv) {
 
 function usage() {
   return [
-    'Usage: node application-answers.mjs --report <report.md> --input <answers.json> [--state filled|submitted] [--date YYYY-MM-DD]',
+    'Usage: node application-answers.mjs --report <report.md> --input <answers.json> [--state filled|submitted] [--date YYYY-MM-DD] [--force]',
     '       node application-answers.mjs --report <report.md> --read [--strict]',
     '       node application-answers.mjs --report <report.md> --read-draft',
     '',
     'The input JSON may contain: freeText, selections, fieldValues, files, date, state.',
+    'Before saving, the free-text answers go through the same fact check as generated CVs and cover letters',
+    '(verify-cv-facts.mjs, sources cv.md + article-digest.md, config/cv-facts.json). A metric, employer, title',
+    'or tool absent from your sources blocks the save with state filled. Fix the answer, add a real figure to',
+    'allow_metrics / allow_facts in config/cv-facts.json, or pass --force to save it anyway.',
+    'With --state submitted the answers already went to the employer, so the record is saved regardless and',
+    'any finding is printed as a warning.',
     '--read prints the parsed ## Application Answers snapshot as JSON (null when the section is absent).',
     '--strict makes --read refuse a partially unreadable section, naming every line it could not parse,',
     'instead of skipping it. Recovery callers (modes/apply.md) want the refusal; the default stays total.',
@@ -525,6 +586,11 @@ async function main() {
   }
   if (args.help) {
     console.log(usage());
+    return;
+  }
+  if (args.force && (args.read || args.readDraft)) {
+    console.error(`--force only applies when saving answers.\n\n${usage()}`);
+    process.exitCode = 1;
     return;
   }
   if (args.strict && !args.read) {
@@ -588,11 +654,42 @@ async function main() {
     state: args.state || input.state,
   };
   const reportPath = resolve(args.report);
-  const updated = upsertApplicationAnswersSection(readFileSync(reportPath, 'utf-8'), snapshot);
+  // Normalized first: an invalid --state must fail before the gate reports on it.
+  const normalized = normalizeApplicationAnswersSnapshot(snapshot);
+  const reportText = readFileSync(reportPath, 'utf-8');
+
+  const factCheck = checkApplicationAnswers(snapshot);
+  const findings = describeFactFindings(factCheck);
+  if (factCheck.verdict === 'block') {
+    // A submitted form is a record of what the employer already has; refusing
+    // to save it would only lose that record, so it is warned about, not blocked.
+    const recordOnly = normalized.state === 'submitted';
+    if (!args.force && !recordOnly) {
+      console.error(`Fact check failed for application answers: ${findings.join('; ')}`);
+      console.error('Nothing was saved. Fix the answer, add a real figure to allow_metrics / allow_facts in');
+      console.error('config/cv-facts.json, or pass --force to save these answers anyway.');
+      process.exitCode = 1;
+      return;
+    }
+    const why = args.force ? '--force' : 'state submitted';
+    console.error(`⚠️  Fact check found unsupported claims, saved anyway (${why}): ${findings.join('; ')}`);
+  } else if (factCheck.verdict === 'warn' && factCheck.warnings.length) {
+    console.error('⚠️  Fact check warning: application answers');
+    for (const phrase of factCheck.warnings) console.error(`  - advisory phrase: ${phrase}`);
+  }
+  if (factCheck.checked && factCheck.configMissing) {
+    console.error('No config/cv-facts.json — forbidden/advisory phrase checks did not run.');
+  }
+
+  const updated = upsertApplicationAnswersSection(reportText, snapshot);
   writeFileSync(reportPath, updated, 'utf-8');
 
-  const normalized = normalizeApplicationAnswersSnapshot(snapshot);
-  console.log(JSON.stringify({ report: reportPath, date: normalized.date, state: normalized.state }, null, 2));
+  console.log(JSON.stringify({
+    report: reportPath,
+    date: normalized.date,
+    state: normalized.state,
+    factCheck: factCheck.checked ? factCheck.verdict : 'skipped',
+  }, null, 2));
 }
 
 if (isMainModule(import.meta.url)) {

@@ -371,6 +371,8 @@ Use `application-answers.mjs` when possible to format/upsert the section:
 node application-answers.mjs --report reports/NNN-company-role-date.md --input answers.json --state filled
 ```
 
+Saving runs the free-text answers through the same fact check as generated CVs and cover letters (`verify-cv-facts.mjs`). If it blocks, an answer states a metric, employer, title or tool that `cv.md` / `article-digest.md` do not back: fix the answer in the form before submitting, or, if the figure is real, add it to `allow_metrics` / `allow_facts` in `config/cv-facts.json`. Use `--force` only when the candidate confirms the claim is true. Questions, selections and short fields such as salary are not checked.
+
 ## Step 9 — Post-apply (optional)
 
 If the candidate confirms that they submitted the application:
