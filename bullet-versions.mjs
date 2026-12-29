@@ -25,9 +25,9 @@
  * `experience[i].bullets[j]`, so a line here, its bead binding and its approval
  * state all share one name.
  *
- * Cursorless: the page uses @cursorless/lib-embed from the user's Cursorless
- * fork (packages/lib-embed, built to dist/; --embed=<dist dir>, default
- * $CURSORLESS_EMBED or ~/code/cursorless/packages/lib-embed/dist). `serve`
+ * Cursorless: the page uses @cursorless/lib-embed, installed from the release
+ * tag on the user's Cursorless fork that package.json pins. --embed=<dist dir>,
+ * $CURSORLESS_EMBED or $CURSORLESS_ROOT use another build instead. `serve`
  * hands those files to the page as they are, and the page runs the real
  * Cursorless engine on the cards on screen (one card per line of one
  * in-memory document) and draws its hats, so a word can be named aloud
