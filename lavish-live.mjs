@@ -32,7 +32,7 @@
 
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { createServer } from 'http';
 import { basename, dirname, join, resolve } from 'path';
@@ -40,8 +40,7 @@ import { fileURLToPath } from 'url';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { GLYPH, PAYLOAD_CSS, norm, unescapeHtml } from './lavish-resume.mjs';
 import { beadIndex, bindPayload, withManifestSummary, withManifestExperience, withManifestEmptySections, withManifestAwards, withFrameBullets, withFrameFields, findDuplicateBeads, frameBulletIds, withHeaderBead, itemsFor, loadSidecar, resolvePayload, sidecarPath } from './payload-beads.mjs';
-import { loadCorpus, mapPayload, toggleConfirm } from './resume-beads.mjs';
-import { STORES } from './payload-beads.mjs';
+import { corpusRow, mapPayload, toggleConfirm } from './resume-beads.mjs';
 import { TREE_CSS, TREE_JS, buildTree, syncTypeLabels, typecheckResume, loadResumeBead, manifestSummaryBead, manifestExperienceBeads, renderTree } from './bead-tree.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -70,13 +69,22 @@ const LIVE_CSS = `
   @media print { .lv-live-dot, .lv-tog { display: none !important; } }
 </style>`;
 
-/** Build the CV HTML for the payload as it is on disk right now. */
-function buildCvHtml(payloadPath) {
-  const tmp = join(ROOT, '.lavish', '.live-render.html');
-  mkdirSync(dirname(tmp), { recursive: true });
-  const template = execFileSync('node', [join(ROOT, 'cv-templates.mjs'), 'resolve', 'cv'], { encoding: 'utf8' }).trim();
-  execFileSync('node', [join(ROOT, 'build-cv-html.mjs'), payloadPath, tmp, template], { stdio: ['ignore', 'ignore', 'inherit'] });
-  return readFileSync(tmp, 'utf8');
+/** Build the CV HTML for a resolved payload. */
+function buildCvHtml(payload) {
+  // Scratch files named per render, then removed: two live pages on one checkout
+  // (another payload, another port) would otherwise build from each other's file
+  // between the write and the read.
+  const stem = join(ROOT, '.lavish', `.live-${process.pid}-${randomBytes(4).toString('hex')}`);
+  mkdirSync(dirname(stem), { recursive: true });
+  try {
+    writeFileSync(`${stem}.json`, JSON.stringify(payload, null, 2));
+    const template = execFileSync('node', [join(ROOT, 'cv-templates.mjs'), 'resolve', 'cv'], { encoding: 'utf8' }).trim();
+    execFileSync('node', [join(ROOT, 'build-cv-html.mjs'), `${stem}.json`, `${stem}.html`, template], { stdio: ['ignore', 'ignore', 'inherit'] });
+    return readFileSync(`${stem}.html`, 'utf8');
+  } finally {
+    rmSync(`${stem}.json`, { force: true });
+    rmSync(`${stem}.html`, { force: true });
+  }
 }
 
 /** The résumé as the beads say it NOW, in render order: the payload and sidecar after every bead-owned transform. Pure apart from reading beads. */
@@ -112,16 +120,19 @@ export function resolveLive(payloadPath, resumeId = null) {
 
 /**
  * One full render. Returns the page html plus every tagged element as
- * { id, html } so /poll can resend exactly those elements out of band.
+ * { id, html } so /poll can resend exactly those elements out of band, and the
+ * resolved payload, sidecar and bead index the html was built from.
+ *
+ * `tree: false` leaves the bead tree out and skips its type-label sync, so a
+ * caller that only shows the résumé writes nothing to a bead by rendering.
+ * `trigger` is the poller's hx-trigger.
  */
-export function renderLive(payloadPath, { server, token, resumeId = null }) {
+export function renderLive(payloadPath, { server, token, resumeId = null, tree: withTree = true, trigger = 'every 4s' }) {
   const { payload, side, idx, changed, rawSide, resumeBead } = resolveLive(payloadPath, resumeId);
   const fromBead = new Set(changed);
-  const resolvedPath = join(ROOT, '.lavish', '.live-payload.json');
-  mkdirSync(dirname(resolvedPath), { recursive: true });
-  writeFileSync(resolvedPath, JSON.stringify(payload, null, 2));
-  let html = buildCvHtml(resolvedPath);
-  const { corpus } = loadCorpus(STORES);
+  let html = buildCvHtml(payload);
+  // The index holds every bead of every store from this render's one read; listing the stores again would double the wait on a slow store.
+  const corpus = [...idx.values()].map(({ store, bead }) => corpusRow(store, bead));
   const map = mapPayload(payload, corpus);
   const itemByRef = new Map(itemsFor(payload, side, idx).map((i) => [i.ref, i]));
   const refByText = new Map(map.rows.map((r) => [norm(r.text), r.ref]));
@@ -231,7 +242,7 @@ export function renderLive(payloadPath, { server, token, resumeId = null }) {
 
   // Descending bead tree: résumé bead on top, manifest edges plus sidecar edges.
   let treeHtml = '';
-  if (resumeId) {
+  if (resumeId && withTree) {
     const tree = buildTree(resumeId, idx, rawSide, resumeBead);
     try { syncTypeLabels(tree, idx); } catch { /* labels are advisory; the on-page warning stays */ }
     treeHtml = renderTree(tree);
@@ -254,17 +265,27 @@ export function renderLive(payloadPath, { server, token, resumeId = null }) {
   // Also the page text outside those elements (role, company, descriptor, dates), which repainting cannot reach.
   const shell = elements.reduce((h, e) => h.split(e.html).join(''), html);
   const struct = createHash('sha1').update(`${elements.map((e) => e.id).join('|')}\n${shell}`).digest('hex').slice(0, 12);
-  const poller = (oob) => `<div id="lv-poll" hx-get="${server}/poll?v=${version}&s=${struct}" hx-trigger="every 4s" hx-swap="none"${oob ? ' hx-swap-oob="outerHTML"' : ''} style="display:none"></div>`;
+  const poller = (oob) => `<div id="lv-poll" hx-get="${server}/poll?v=${version}&s=${struct}" hx-trigger="${esc(trigger)}" hx-swap="none"${oob ? ' hx-swap-oob="outerHTML"' : ''} style="display:none"></div>`;
 
   const head = `<meta name="htmx-config" content='{"selfRequestsOnly":false,"allowEval":false}'>
-<script src="${HTMX_NAME}"></script>${PAYLOAD_CSS}${LIVE_CSS}${resumeId ? TREE_CSS : ''}`;
+<script src="${HTMX_NAME}"></script>${PAYLOAD_CSS}${LIVE_CSS}${treeHtml ? TREE_CSS : ''}`;
   html = html
     .replace('</head>', `${head}</head>`)
     .replace(/<body([^>]*)>/, `<body$1 hx-headers='${esc(JSON.stringify({ 'X-Lavish-Token': token }))}'>`)
-    .replace('</body>', `${treeHtml}${poller(false)}${resumeId ? TREE_JS : ''}</body>`);
+    .replace('</body>', `${treeHtml}${poller(false)}${treeHtml ? TREE_JS : ''}</body>`);
 
   const oob = () => `${elements.map((e) => e.html.replace(/^<(\w+)/, '<$1 hx-swap-oob="outerHTML"')).join('\n')}\n${poller(true)}`;
-  return { html, version, struct, oob, tally, drift };
+  return { html, version, struct, oob, tally, drift, payload, side, idx };
+}
+
+/**
+ * What GET /poll answers for a render, given the version and structure the
+ * page already shows: nothing, a reload, or the changed elements out of band.
+ */
+export function pollAnswer(r, { v, s }) {
+  if (r.version === v) return { code: 204, body: '', headers: {} };
+  if (s && s !== r.struct) return { code: 200, body: '', headers: { 'HX-Refresh': 'true' } };
+  return { code: 200, body: r.oob(), headers: {} };
 }
 
 /**
@@ -345,14 +366,10 @@ function startServer(payloadPath, { port, token, resumeId, host = '127.0.0.1', b
         if (busy) return send(res, 204, '');
         busy = Promise.resolve().then(render);
         const r = await busy.finally(() => { busy = null; });
-        if (r.version === url.searchParams.get('v')) return send(res, 204, '');
-        const s = url.searchParams.get('s');
-        if (s && s !== r.struct) {
-          // Structure changed: refresh the Lavish copy on disk, then have the page reload itself.
-          if (lavishCopy) writeFileSync(lavishCopy.path, renderLive(payloadPath, { server: lavishCopy.server, token, resumeId }).html);
-          return send(res, 200, '', 'text/html; charset=utf-8', { 'HX-Refresh': 'true' });
-        }
-        return send(res, 200, r.oob());
+        const answer = pollAnswer(r, { v: url.searchParams.get('v'), s: url.searchParams.get('s') });
+        // Structure changed: refresh the Lavish copy on disk before the page reloads itself.
+        if (answer.headers['HX-Refresh'] && lavishCopy) writeFileSync(lavishCopy.path, renderLive(payloadPath, { server: lavishCopy.server, token, resumeId }).html);
+        return send(res, answer.code, answer.body, 'text/html; charset=utf-8', answer.headers);
       }
       if (req.method === 'POST' && url.pathname === '/toggle') {
         if (req.headers['x-lavish-token'] !== token) return send(res, 403, 'bad token', 'text/plain');
