@@ -100,8 +100,9 @@ test('the sheets break where the printed PDF breaks, bullet for bullet', { skip:
   assert.deepEqual([...new Set(shown.where.map(([, page]) => page))], [0, 1], 'the fixture really does break');
 });
 
-async function openPage() {
+async function openPage({ view = 'paper' } = {}) {
   const page = await browser.newPage({ viewport: { width: 1500, height: 1000 } });
+  await page.addInitScript((v) => { localStorage.bvView = v; }, view);
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   await page.goto(`${base}/`);
@@ -119,6 +120,19 @@ test('the served page shows Letter sheets and says how many', { skip: NO_BROWSER
   await page.waitForFunction(() => document.querySelector('#pages').textContent === ' · 2 pages');
   const lines = await (await fetch(`${base}/api/lines`)).json();
   await frame.waitForFunction((n) => document.querySelectorAll('.bv-dim').length === n, lines.lines.filter((l) => !l.about).length);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('opened on the cards, the page counts no sheets until the paper is on show', { skip: NO_BROWSER }, async () => {
+  const { page, frame, errors } = await openPage({ view: 'versions' });
+  // Hidden, the paper has no boxes to measure, so any count it gave would be a guess.
+  await page.waitForFunction(() => document.querySelector('#dk-bead').textContent.length > 0);
+  // lib-embed's stylesheet lands when its import settles, which is when the paper used to report a size unmeasured.
+  if (!NO_HATS) await frame.waitForFunction(() => document.head.lastElementChild.tagName === 'STYLE' && document.head.lastElementChild.textContent.includes('cl-hat'));
+  assert.equal(await page.evaluate(() => document.querySelector('#pages').textContent), '');
+  await page.click('[data-view="paper"]');
+  await page.waitForFunction(() => document.querySelector('#pages').textContent === ' · 2 pages');
   assert.deepEqual(errors, []);
   await page.close();
 });
