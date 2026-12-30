@@ -21,6 +21,35 @@
  *   - a human reads `serve` (a local web page with Accept buttons) or `render`
  *     (a static copy of the same page).
  *
+ * The served page is live. It shows the résumé itself, built by the résumé
+ * template and laid out as the sheets it prints on (lib/bullet-paper.mjs: paper
+ * size, page margins, page breaks where the PDF breaks), and repaints a line
+ * within a few seconds of its bead changing, whoever changed it (the page, an
+ * agent's `edit`, any other bead tool). lavish-live.mjs does the reading and
+ * the repainting; this page adds no second copy of either.
+ *
+ * Editing: one editor, under the paper. It loads the selected line's bead
+ * text; Save writes that bead (lib/bullet-live.mjs) and Add keeps the wording
+ * as one more version instead. A save never confirms: the bead's
+ * `confirmed:<hash>` label is for the old wording, so the line reads STALE
+ * until a person confirms it the usual way. If the bead changed after the
+ * editor loaded it, the page says so and shows the new text before anything is
+ * overwritten. Agents edit with `lines` (read, with each line's hash) and
+ * `edit --base=<hash>` (write); the same rule refuses a stale base.
+ *
+ * Each save runs the checks the repo already has for a bullet (bead-typecheck's
+ * shape rules, cv-voice's wording rules) and shows what fails. They flag; they
+ * do not block, and they do not grade a wording against another.
+ *
+ * `--about=<subject>` (or the About box) puts the lines on a subject forward,
+ * e.g. `--about=testing` or `--about="testing, vitest, QA"`: other lines dim
+ * and line stepping skips them.
+ *
+ * The server binds 127.0.0.1 only, answers only requests addressed to a
+ * loopback name, and takes a POST only with the page's token (the same
+ * X-Lavish-Token guard lavish-live.mjs uses). The command line needs no token:
+ * it writes the sidecar and the beads directly and the open page follows.
+ *
  * Refs are the ones payload-beads.mjs and resume-beads.mjs use: `summary` and
  * `experience[i].bullets[j]`, so a line here, its bead binding and its approval
  * state all share one name.
@@ -58,8 +87,12 @@
  *   node bullet-versions.mjs accept <payload.json> <ref> <id>   record the human's pick
  *   node bullet-versions.mjs unaccept <payload.json> <ref> <id>
  *   node bullet-versions.mjs own    <payload.json> <ref> <text> add the human's own wording, accepted
+ *   node bullet-versions.mjs update <payload.json> <blob.json|->  record choices (see applyUpdate)
+ *   node bullet-versions.mjs lines  <payload.json> [--resume=<id>] [--about=testing] [--json]   the lines as the beads have them now
+ *   node bullet-versions.mjs edit   <payload.json> <line|ref|bead> <text|-> --base=<hash> [--force] [--resume=<id>]   save a line's text to its bead
  *   node bullet-versions.mjs render <payload.json> [--out=file.html]
- *   node bullet-versions.mjs serve  <payload.json> [--port=4390] [--host=127.0.0.1] [--sync] [--embed=cursorless/packages/lib-embed/dist] [--cursorless=~/code/cursorless] [--keys=other-keyset.mjs]
+ *   node bullet-versions.mjs render <payload.json> --paper [--resume=<id>] [--format=letter|a4] [--out=file.html]   a static copy of the paper view
+ *   node bullet-versions.mjs serve  <payload.json> [--port=4390] [--resume=<id>] [--about=testing] [--format=letter|a4] [--sync] [--embed=cursorless/packages/lib-embed/dist] [--cursorless=~/code/cursorless] [--keys=other-keyset.mjs]
  *   node bullet-versions.mjs sync   <payload.json> [--store=brain]
  *   node bullet-versions.mjs apply  <payload.json> <ref>        write the single accepted text into the payload (keeps a .bak)
  *   node bullet-versions.mjs --self-test
@@ -69,16 +102,29 @@
  *       "claims":   [ { "text": "2,000+ users", "basis": "cv.md", "q": "optional question" } ],
  *       "versions": [ { "angle": "outcome-first", "text": "..." } ] } } }
  *   Versions with identical text are skipped; ids (v1, v2 ...) are assigned per line.
+ *
+ * `--resume=<id>` names the résumé bead whose manifest owns the order of jobs
+ * and bullets, as in lavish-live.mjs.
  */
 
 import { execFileSync } from 'child_process';
+import { randomBytes } from 'crypto';
 import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { createServer } from 'http';
 import { homedir } from 'os';
-import { basename, join, resolve } from 'path';
+import { basename, dirname, join, resolve } from 'path';
+import { fileURLToPath } from 'url';
+import { pollAnswer, renderLive, resolveLive } from './lavish-live.mjs';
+import { findLine, liveLines, saveLine, voiceSource } from './lib/bullet-live.mjs';
+import { paperDoc, printReady } from './lib/bullet-paper.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { loadKeys as loadCursorlessKeys } from './lib/hat-keys.mjs';
 import { defaultEmbedDir, hasEmbed, loadKeys as loadEmbedKeys } from './lib/hat-keys-embed.mjs';
+import { resolvePageFormat } from './lib/page-format.mjs';
+import { getProfilePath } from './path-resolver.mjs';
+import { bindPayload, loadSidecar as loadBindings } from './payload-beads.mjs';
+
+const HTMX_SRC = join(dirname(fileURLToPath(import.meta.url)), 'lib', 'vendor', 'htmx-2.0.4.min.js');
 
 export const ANGLES = [
   'outcome-first', 'problem-first', 'user-first', 'scale-first', 'how-first',
@@ -355,14 +401,260 @@ document.addEventListener('submit',async e=>{e.preventDefault();const f=e.target
 }
 
 /**
- * The live page: one line at a time, its versions as flip cards (Like / Pass),
- * then a compare view that shows up to 4 liked versions side by side to narrow
- * them down and Keep the one(s) to use. Full screen button; the header folds
- * away to a thin strip. Order is the order versions were written or liked,
- * never a judgment.
+ * Runs in the served page: the paper pane, the editor under it, and the lines
+ * as the beads have them now. `app` is the page's own state and functions.
+ * Kept as a function (serialised into the page) so it is parsed and linted as
+ * code, unlike the rest of the page script.
  */
-export function renderCards(side, { keys = [] } = {}) {
+function liveShell(app) {
+  const { S, st, L, $, esc, post, LIVE } = app;
+  const STATUS = { CONFIRMED: 'confirmed', STALE: 'edited since it was confirmed', UNCONFIRMED: 'not confirmed', UNMAPPED: 'no bead' };
+  const frame = $('#paper');
+  const wrap = $('#paperwrap');
+  const zoomBox = $('#paperzoom');
+  const ta = $('#ed-text');
+  const paper = () => { try { return frame.contentWindow.BVPaper || null; } catch { return null; } };
+  let lines = {};
+  // ref -> { text, base }: unsaved wording, and the hash of the bead text it was started from.
+  const drafts = {};
+  let conflict = null;
+  let size = null;
+  let about = LIVE.about || '';
+  let marksOn = localStorage.bvMarks !== 'off';
+  let zoom = localStorage.bvZoom || 'fit';
+  let view = localStorage.bvView === 'versions' ? 'versions' : 'paper';
+  let shownRef = null;
+  let note = null;
+  let loading = null;
+  const cur = () => lines[L().ref] || null;
+  const inFocus = (l) => !about || !lines[l.ref] || lines[l.ref].about;
+
+  function scale() {
+    if (!size) return 1;
+    if (zoom === 'fit') return Math.max(0.3, Math.min(2, (wrap.clientWidth - 2) / (size.sheet.w + 48)));
+    return +zoom || 1;
+  }
+  function fitZoom() {
+    if (!size) return;
+    const z = scale();
+    frame.style.width = `${size.w}px`;
+    frame.style.height = `${size.h}px`;
+    frame.style.transform = `scale(${z})`;
+    zoomBox.style.width = `${size.w * z}px`;
+    zoomBox.style.height = `${size.h * z}px`;
+    $('#zoom').textContent = `${Math.round(z * 100)}%`;
+  }
+  function setZoom(next) {
+    zoom = next;
+    localStorage.bvZoom = String(next);
+    fitZoom();
+    reveal();
+  }
+  /** Scroll the pane so the selected line's sheet and the line itself are in view. */
+  function reveal() {
+    const p = paper();
+    const r = p && view === 'paper' && size ? p.rectOf(L().ref) : null;
+    if (!r) return;
+    const z = scale();
+    const top = r.top * z;
+    if (top < wrap.scrollTop + 20 || (r.top + r.height) * z > wrap.scrollTop + wrap.clientHeight - 20) wrap.scrollTop = Math.max(0, top - wrap.clientHeight / 3);
+    const pitch = size.sheet.w + 24;
+    const sheetLeft = Math.floor(Math.max(0, r.left - 24) / pitch) * pitch * z;
+    if (sheetLeft < wrap.scrollLeft || (r.left + r.width) * z > wrap.scrollLeft + wrap.clientWidth) wrap.scrollLeft = sheetLeft;
+  }
+  function setView(next) {
+    view = next === 'versions' ? 'versions' : 'paper';
+    localStorage.bvView = view;
+    document.body.classList.toggle('paper', view === 'paper');
+    for (const b of document.querySelectorAll('[data-view]')) b.classList.toggle('sel', b.dataset.view === view);
+    app.draw();
+    // The paper has no layout while its pane is hidden; it measures again once shown.
+    const p = paper();
+    if (p && view === 'paper') p.refresh();
+    reveal();
+  }
+  function pushMarks() {
+    const p = paper();
+    if (!p) return;
+    const m = {};
+    for (const l of Object.values(lines)) m[l.ref] = { about: l.about, flagged: l.flags.length > 0 };
+    p.setMarks(m, { dim: !!about, show: marksOn });
+    p.select(L().ref);
+  }
+  function loadLines() {
+    if (loading) return loading;
+    loading = (async () => {
+      try {
+        const r = await fetch(`/api/lines?about=${encodeURIComponent(about)}`);
+        const j = await r.json();
+        if (!r.ok) { note = { text: j.error || 'The bead stores could not be read.', kind: 'err' }; return; }
+        lines = Object.fromEntries(j.lines.map((l) => [l.ref, l]));
+        const n = j.lines.filter((l) => l.about).length;
+        $('#aboutn').textContent = about ? `${n} of ${j.lines.length} lines` : '';
+        // Marks need only the lines; the next request can wait behind a slow store read.
+        pushMarks();
+        const raw = await fetch('/api/raw');
+        if (raw.ok) Object.assign(S, await raw.json());
+      } catch (e) {
+        note = { text: `Lines did not load: ${e.message}`, kind: 'err' };
+      } finally {
+        loading = null;
+        app.draw();
+      }
+    })();
+    return loading;
+  }
+
+  function sync() {
+    const l = L();
+    const v = cur();
+    const d = drafts[l.ref];
+    $('#dk-id').textContent = `Line ${st.line}${l.ref === 'summary' ? ' · Summary' : ''}`;
+    $('#dk-where').textContent = l.where || '';
+    const chip = $('#dk-bead');
+    chip.className = `beadchip ${v ? v.status : ''}`;
+    chip.textContent = !v ? '' : v.bead ? `${v.bead} · ${STATUS[v.status]}` : 'no bead';
+    const want = d ? d.text : v ? v.text : l.source;
+    if (ta.value !== want) ta.value = want;
+    $('#ed-save').disabled = !(v && v.editable && d);
+    $('#ed-reset').disabled = !d;
+    $('#dk-versions').textContent = `Versions (${l.versions.length})`;
+    const moved = d && v && v.hash !== d.base ? { hash: v.hash, text: v.text } : null;
+    const c = conflict && conflict.ref === l.ref ? conflict : moved;
+    $('#dk-warn').innerHTML = c ? `<b>This bead changed since you loaded it.</b> It now reads: <q>${esc(c.text)}</q> <button type="button" id="cf-over">Save mine over it</button> <button type="button" id="cf-theirs">Use theirs</button>` : '';
+    $('#dk-flags').innerHTML = !v ? ''
+      : (v.flags.length ? v.flags.map((f) => `<span class="flag" title="${esc(f.check)} check on the saved text">${esc(f.problem)}</span>`).join('') : '<span class="okflag">Checks pass</span>')
+        + (v.editable ? '' : `<span class="why">Not editable here: ${esc(v.why)}</span>`);
+    const msg = $('#dk-msg');
+    msg.textContent = note ? note.text : '';
+    msg.className = note ? note.kind : '';
+    const p = paper();
+    if (p) p.select(l.ref);
+    if (shownRef !== l.ref) { shownRef = l.ref; reveal(); }
+  }
+
+  async function save(force) {
+    const l = L();
+    const v = cur();
+    const d = drafts[l.ref];
+    if (!v || !v.editable || !d) return;
+    const r = await fetch('/api/edit', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-lavish-token': LIVE.token },
+      body: JSON.stringify({ ref: l.ref, text: d.text, base: d.base, force: !!force }),
+    });
+    if (r.status === 409) { conflict = { ref: l.ref, ...(await r.json()).conflict }; note = null; sync(); return; }
+    if (!r.ok) { note = { text: await r.text(), kind: 'err' }; sync(); return; }
+    const j = await r.json();
+    delete drafts[l.ref];
+    conflict = null;
+    if (j.same) note = { text: 'Nothing to save: the bead already reads this.', kind: 'ok' };
+    else {
+      lines[l.ref] = { ...v, text: j.now.text, hash: j.now.hash, status: j.now.status, flags: j.flags };
+      note = { text: `Saved to ${j.bead}.${j.lapsed ? ' Its confirmation was for the old wording and no longer applies.' : ''}`, kind: 'ok' };
+      const p = paper();
+      if (p) p.pollNow();
+    }
+    app.draw();
+  }
+
+  ta.addEventListener('input', () => {
+    const l = L();
+    const v = cur();
+    if (v && ta.value === v.text && !(conflict && conflict.ref === l.ref)) delete drafts[l.ref];
+    else drafts[l.ref] = { text: ta.value, base: drafts[l.ref] ? drafts[l.ref].base : v ? v.hash : null };
+    note = null;
+    sync();
+  });
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') ta.blur();
+    else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save(false); }
+  });
+  $('#ed').addEventListener('submit', (e) => { e.preventDefault(); e.stopPropagation(); save(false); });
+  $('#dock').addEventListener('click', async (e) => {
+    const id = e.target.id;
+    const l = L();
+    if (id === 'cf-over') save(true);
+    else if (id === 'cf-theirs' || id === 'ed-reset') { delete drafts[l.ref]; conflict = null; note = null; if (id === 'cf-theirs') loadLines(); else sync(); }
+    else if (id === 'ed-add') {
+      if (ta.value.trim() && await post('/api/own', { ref: l.ref, text: ta.value })) { const r = await fetch('/api/raw'); Object.assign(S, await r.json()); note = { text: 'Kept as a version of this line.', kind: 'ok' }; app.draw(); }
+    } else if (id === 'dk-versions') { st.mode = 'cards'; setView('versions'); }
+  });
+  $('#about').value = about;
+  $('#about').addEventListener('change', (e) => { about = e.target.value.trim(); loadLines(); });
+  for (const b of document.querySelectorAll('[data-view]')) b.addEventListener('click', () => setView(b.dataset.view));
+  for (const b of document.querySelectorAll('[data-zoom]')) {
+    b.addEventListener('click', () => {
+      const z = b.dataset.zoom;
+      setZoom(z === 'fit' ? 'fit' : z === '1' ? 1 : Math.max(0.3, Math.min(3, Math.round((scale() + +z) * 10) / 10)));
+    });
+  }
+  $('#marks').addEventListener('click', () => { marksOn = !marksOn; localStorage.bvMarks = marksOn ? 'on' : 'off'; $('#marks').textContent = marksOn ? 'Marks on' : 'Marks off'; pushMarks(); });
+  $('#marks').textContent = marksOn ? 'Marks on' : 'Marks off';
+  window.addEventListener('resize', fitZoom);
+
+  window.BV = {
+    pick(ref) {
+      const i = S.lines.findIndex((l) => l.ref === ref);
+      if (i >= 0 && i !== st.line) app.go(i);
+    },
+    paperChanged(s) {
+      const first = !size;
+      size = s;
+      $('#pages').textContent = ` · ${s.pages} ${s.pages === 1 ? 'page' : 'pages'}`;
+      fitZoom();
+      if (first) reveal();
+      loadLines();
+    },
+  };
+  document.body.classList.toggle('paper', view === 'paper');
+  for (const b of document.querySelectorAll('[data-view]')) b.classList.toggle('sel', b.dataset.view === view);
+  loadLines();
+
+  return {
+    sync,
+    view: () => view,
+    hats(on) { const p = paper(); if (p) p.setHats(on); },
+    chip: (l) => `${lines[l.ref] && lines[l.ref].flags.length ? ' flag' : ''}${inFocus(l) ? '' : ' dim'}${drafts[l.ref] ? ' draft' : ''}`,
+    step(dir) {
+      const n = S.lines.length;
+      let i = st.line;
+      for (let k = 0; k < n; k += 1) { i = (i + dir + n) % n; if (inFocus(S.lines[i])) break; }
+      app.go(i);
+    },
+    editFrom(id) {
+      const l = L();
+      const v = cur();
+      const version = l.versions.find((x) => x.id === id);
+      if (!version) return;
+      drafts[l.ref] = { text: version.text, base: drafts[l.ref] ? drafts[l.ref].base : v ? v.hash : null };
+      sync();
+      ta.focus();
+    },
+    key(e, k) {
+      if (k === 'p') { setView(view === 'paper' ? 'versions' : 'paper'); return true; }
+      if (k === 'e') { e.preventDefault(); ta.focus(); return true; }
+      if (k === 'm') { $('#marks').click(); return true; }
+      if (view !== 'paper') return false;
+      if (k === '+' || k === '=') { setZoom(Math.min(3, Math.round((scale() + 0.1) * 10) / 10)); return true; }
+      if (k === '-') { setZoom(Math.max(0.3, Math.round((scale() - 0.1) * 10) / 10)); return true; }
+      if (k === '0') { setZoom('fit'); return true; }
+      return /^[1-9c]$/.test(k);
+    },
+  };
+}
+
+/**
+ * The live page. Paper view: the résumé as its printed sheets (an iframe on
+ * /paper), with the editor for the selected line under it. Versions view: one
+ * line at a time, its versions as cards (Like / Keep), then a compare view
+ * that shows up to 4 liked versions side by side to narrow them down and Keep
+ * the one(s) to use. Full screen button; the header folds away to a thin
+ * strip. Order is the order versions were written or liked, never a judgment.
+ */
+export function renderCards(side, { keys = [], token = '', about = '' } = {}) {
   const data = JSON.stringify(side).replace(/</g, '\\u003c');
+  const liveData = JSON.stringify({ token, about }).replace(/</g, '\\u003c');
   const shapeData = JSON.stringify(keys.map((k) => ({ spoken: k.spoken, svg: k.svg }))).replace(/</g, '\\u003c');
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -377,7 +669,22 @@ header{border-bottom:1px solid var(--line);padding:10px 20px;display:flex;gap:14
 header h1{font-size:16px;margin:0}.meta{color:var(--mute);font-size:13px}.chips{display:flex;gap:4px;flex-wrap:wrap;flex:1}
 .chip{min-width:30px;padding:2px 8px;font-size:12px;border-radius:999px}.chip.cur{outline:2px solid var(--ink)}.chip.has-like{border-color:var(--like)}.chip.has-keep{background:var(--accbg);border-color:var(--acc);color:var(--acc)}
 body.folded header{display:none}.float{display:none;position:absolute;top:10px;right:14px;z-index:10;box-shadow:0 2px 8px rgba(0,0,0,.12)}body.folded .float{display:block}
-.tools{display:flex;gap:6px;margin-left:auto}
+.tools{display:flex;gap:6px;margin-left:auto;align-items:center;flex-wrap:wrap}
+.chips{order:5;flex:1 1 100%}body:not(.paper) #dk-versions{display:none}
+body.paper main{display:none}#paperpane{display:none;flex:1;min-height:0}body.paper #paperpane{display:flex}
+#paperwrap{flex:1;overflow:auto;background:#6f737a}#paperzoom{overflow:hidden}#paper{border:0;display:block;transform-origin:0 0;background:#6f737a}
+.seg{display:inline-flex}.seg button{border-radius:0}.seg button:first-child{border-radius:8px 0 0 8px}.seg button:last-child{border-radius:0 8px 8px 0;border-left:0}.seg button.sel{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.about{font-size:13px;color:var(--mute);display:inline-flex;gap:6px;align-items:center}.about input{font:inherit;padding:4px 8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+.zoomer{display:none;gap:4px;align-items:center;font-size:13px;color:var(--mute)}body.paper .zoomer{display:inline-flex}body:not(.paper) #marks{display:none}
+.chip.flag{border-style:dashed;border-color:var(--warn)}.chip.dim{opacity:.35}.chip.draft::after{content:' •'}
+#dock{border-top:1px solid var(--line);padding:10px 20px 12px;background:var(--bg)}
+.dk-head{display:flex;gap:10px;align-items:center;margin-bottom:8px}.dk-head .sp{flex:1}.dk-id{font-weight:800;font-size:18px}body:not(.paper) .dk-head [data-line]{display:none}
+.beadchip{font:12px/1.6 ui-monospace,Menlo,monospace;border:1px solid var(--line);border-radius:999px;padding:0 10px;color:var(--mute)}.beadchip:empty{display:none}.beadchip.CONFIRMED{color:var(--acc);border-color:var(--acc)}.beadchip.STALE,.beadchip.UNCONFIRMED{color:var(--warn);border-color:var(--warn)}
+#ed{display:flex;gap:10px;align-items:flex-start}#ed textarea{flex:1;font:inherit;font-size:17px;line-height:1.45;min-height:60px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);resize:vertical}
+.ed-btns{display:flex;flex-direction:column;gap:6px}button:disabled{opacity:.45;cursor:default}
+.warn:not(:empty){background:var(--warnbg);color:var(--warn);padding:8px 12px;border-radius:8px;margin-top:8px;font-size:14px}.warn q{color:var(--ink)}
+#dk-flags{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;font-size:13px}.flag{background:var(--warnbg);color:var(--warn);border-radius:6px;padding:1px 8px}.okflag{color:var(--acc)}.why{color:var(--mute)}
+#dk-msg{font-size:13px;margin-top:6px;color:var(--mute)}#dk-msg.ok{color:var(--acc)}#dk-msg.err{color:var(--warn)}#dk-msg:empty{display:none}
 main{flex:1;display:flex;flex-direction:column;max-width:1280px;width:100%;margin:0 auto;padding:14px 24px 20px;min-height:0}
 .ctx{display:flex;gap:10px;align-items:flex-start}.ctx .w{flex:1;min-width:0}.where{font-size:13px;color:var(--mute)}
 .now{color:var(--mute);border-left:3px solid var(--line);padding:2px 12px;margin:4px 0}.lbl{font-size:11px;text-transform:uppercase;letter-spacing:.06em;display:block}
@@ -395,43 +702,50 @@ details{font-size:14px;color:var(--mute);margin:2px 0 8px}details ul{margin:4px 
 .cc .row{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--mute)}.cc .row .sp{flex:1}
 .note{color:var(--mute);font-size:14px;margin:6px 0}body.hats .cc .text{line-height:1.85}.vid{font-weight:700;color:var(--ink);font-size:15px}.lid{font-weight:800;color:var(--ink);margin-right:8px;font-size:26px;vertical-align:middle}.cc .vid{font-size:18px}
 mark{background:var(--warnbg);color:var(--warn);padding:0 3px;border-radius:3px}
-.own{display:flex;gap:8px;width:100%;max-width:980px;margin-top:16px}.own textarea{flex:1;font:inherit;min-height:42px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
 .keys{font-size:12px;color:var(--mute);text-align:center;margin-top:8px}kbd{border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:11px}
 </style></head><body>
 <header><div class="full"><h1>Bullet versions</h1><span class="meta">${esc(side.payload)}${side.review_bead ? ` · bead ${esc(side.review_bead)}` : ''}</span></div>
-<span class="meta"><span id="kept"></span></span><div class="chips full" id="chips"></div>
-<div class="tools"><button id="fold" title="Fold the header (H)">Fold header</button><button id="hats" title="Cursorless hats on card words (T)">Hats</button><button id="fs" title="Full screen (F)">Full screen</button></div></header>
+<span class="meta"><span id="kept"></span><span id="pages"></span></span><div class="chips full" id="chips"></div>
+<div class="tools"><span class="seg"><button data-view="paper" title="The résumé at paper size (P)">Paper</button><button data-view="versions" title="The versions of one line (P)">Versions</button></span>
+<label class="about" title="Put the lines on a subject forward: other lines dim and line stepping skips them">About <input id="about" size="10" placeholder="e.g. testing"> <span id="aboutn"></span></label>
+<span class="zoomer"><button data-zoom="-0.1" title="Smaller (-)">−</button><span id="zoom">100%</span><button data-zoom="0.1" title="Larger (+)">+</button><button data-zoom="fit" title="Fit the sheet to the pane (0)">Fit</button><button data-zoom="1" title="Paper size">100%</button></span>
+<button id="marks" title="Status dots beside each line (M)">Marks on</button><button id="fold" title="Fold the header (H)">Fold header</button><button id="hats" title="Cursorless hats on the words (T)">Hats</button><button id="fs" title="Full screen (F)">Full screen</button></div></header>
 <button id="unfold" class="float" title="Show the header (H)">☰ Header</button>
+<section id="paperpane"><div id="paperwrap"><div id="paperzoom"><iframe id="paper" src="/paper" title="The résumé at paper size"></iframe></div></div></section>
 <main id="app"></main>
+<section id="dock">
+<div class="dk-head"><button data-line="-1" title="Previous line (K)">‹ Line</button><span class="dk-id" id="dk-id"></span><span class="where" id="dk-where"></span><span id="dk-bead" class="beadchip"></span><span class="sp"></span><button type="button" id="dk-versions" title="The versions of this line (P)">Versions</button><button data-line="1" title="Next line (J)">Line ›</button></div>
+<form id="ed"><textarea id="ed-text" rows="2" spellcheck="true" aria-label="The text of this line (E)"></textarea><div class="ed-btns"><button id="ed-save" type="submit" title="Write this text to the bead behind the line (Ctrl or Cmd + Enter)">Save to bead</button><button id="ed-add" type="button" title="Keep this wording as one more version; the bead is not changed">Add as a version</button><button id="ed-reset" type="button" title="Drop your unsaved wording">Reset</button></div></form>
+<div id="dk-warn" class="warn"></div><div id="dk-flags"></div><div id="dk-msg"></div>
+</section>
 <script>
-const S=${data};const SH=${shapeData};
+const S=${data};const SH=${shapeData};const LIVE=${liveData};
 const st={line:Math.max(0,Math.min(S.lines.length-1,+(location.hash.slice(1))||0)),v:0,mode:'cards',page:0};
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const mk=s=>esc(s).replace(/\\[N\\]/g,'<mark title="Unknown number: fill in or drop">[N]</mark>');
 const L=()=>S.lines[st.line];
 const liked=l=>l.liked||[];const kept=l=>l.accepted||[];
-async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)});if(!r.ok){alert(await r.text());return false}return true}
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'content-type':'application/json','x-lavish-token':LIVE.token},body:JSON.stringify(b)});if(!r.ok){alert(await r.text());return false}return true}
 async function toggleLike(id){const l=L();const on=!liked(l).includes(id);if(await post('/api/like',{ref:l.ref,id,on})){l.liked=liked(l).filter(x=>x!==id);if(on)l.liked.push(id);draw()}return on}
 async function toggleKeep(id){const l=L();const on=!kept(l).includes(id);if(await post('/api/accept',{ref:l.ref,id,on})){l.accepted=kept(l).filter(x=>x!==id);if(on)l.accepted.push(id);draw()}}
 function go(i){st.line=(i+S.lines.length)%S.lines.length;st.v=0;st.page=0;st.mode='cards';location.hash=st.line;draw()}
-function chips(){$('#chips').innerHTML=S.lines.map((l,i)=>'<button class="chip'+(i===st.line?' cur':'')+(liked(l).length?' has-like':'')+(kept(l).length?' has-keep':'')+'" data-go="'+i+'">'+(l.ref==='summary'?'0 Summary':i)+'</button>').join('');
+function chips(){$('#chips').innerHTML=S.lines.map((l,i)=>'<button class="chip'+(i===st.line?' cur':'')+(liked(l).length?' has-like':'')+(kept(l).length?' has-keep':'')+LV.chip(l)+'" data-go="'+i+'">'+(l.ref==='summary'?'0 Summary':i)+'</button>').join('');
  $('#kept').textContent=S.lines.filter(l=>kept(l).length).length+' of '+S.lines.length+' lines kept · on line '+st.line+' (0 to '+(S.lines.length-1)+')'}
 function ctx(l){const c=(l.claims||[]).map(c=>'<li><span class="basis'+(c.basis==='cv.md'?' ok':'')+'">'+(c.basis==='cv.md'?'in cv.md':esc(c.basis))+'</span>'+esc(c.text)+(c.q?' <span class="q">'+esc(c.q)+'</span>':'')+'</li>').join('');
  return '<div class="ctx"><button data-line="-1" title="Previous line (K)">‹ Line</button><div class="w"><div class="where"><span class="lid">Line '+st.line+(l.ref==='summary'?' · Summary':'')+'</span> '+esc(l.where)+'</div><div class="now"><span class="lbl">On the résumé now</span>'+mk(l.source)+'</div>'+(c?'<details><summary>Facts this line leans on</summary><ul>'+c+'</ul></details>':'')+'</div><button data-line="1" title="Next line (J)">Line ›</button></div>'
  +'<div class="tabs"><button data-mode="cards" class="'+(st.mode==='cards'?'sel':'')+'">All versions ('+l.versions.length+')</button><button data-mode="compare" class="'+(st.mode==='compare'?'sel':'')+'">Compare liked ('+liked(l).length+')</button></div>'}
 function cards(l){if(!l.versions.length)return '<div class="stage"><p class="note">No versions yet for this line.</p></div>';
  return '<div class="grid all">'+l.versions.map(v=>{const on=liked(l).includes(v.id),k=kept(l).includes(v.id);
-  return '<div class="cc'+(k?' k':on?' l':'')+foc(v.id)+'" data-vcard="'+v.id+'">'+shp(l,v.id)+'<div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span></div><div class="text" data-raw="'+esc(v.text)+'">'+mk(v.text)+'</div><div class="row"><span class="sp"></span><button data-like="'+v.id+'" class="'+(on?'on':'')+'">'+(on?'♥ Liked':'♡ Like')+'</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button></div></div>'}).join('')+'</div>'
- +'<div class="keys"><kbd>1</kbd>–<kbd>9</kbd> like that version · <kbd>C</kbd> compare liked · <kbd>J</kbd>/<kbd>K</kbd> next/previous line · <kbd>F</kbd> full screen · <kbd>H</kbd> fold header</div>'+own(l)}
+  return '<div class="cc'+(k?' k':on?' l':'')+foc(v.id)+'" data-vcard="'+v.id+'">'+shp(l,v.id)+'<div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span></div><div class="text" data-raw="'+esc(v.text)+'">'+mk(v.text)+'</div><div class="row"><span class="sp"></span><button data-like="'+v.id+'" class="'+(on?'on':'')+'">'+(on?'♥ Liked':'♡ Like')+'</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button><button data-edit="'+v.id+'" title="Load this wording into the editor below">Edit from this</button></div></div>'}).join('')+'</div>'
+ +'<div class="keys"><kbd>1</kbd>–<kbd>9</kbd> like that version · <kbd>C</kbd> compare liked · <kbd>J</kbd>/<kbd>K</kbd> next/previous line · <kbd>P</kbd> paper · <kbd>E</kbd> edit · <kbd>F</kbd> full screen · <kbd>H</kbd> fold header</div>'}
 function shp(l,id){const k=SH[l.versions.findIndex(v=>v.id===id)];if(!k)return '';return '<span class="shape" title="Say: '+esc(k.spoken)+'">'+k.svg+'<span>'+esc(k.spoken)+'</span></span>'}
 function foc(id){return S.focus&&S.focus.line===st.line&&S.focus.id===id?' focus':''}
-function own(l){return '<form class="own" data-own="'+esc(l.ref)+'"><textarea placeholder="Or write your own wording. It joins your liked cards."></textarea><button>Add mine</button></form>'}
 function compare(l){const ids=liked(l);if(!ids.length)return '<div class="stage"><p class="note">Nothing liked on this line yet. Go through the cards and Like the ones worth a second look.</p><button data-mode="cards">Back to cards</button></div>';
  const pages=Math.ceil(ids.length/4);st.page=Math.min(st.page,pages-1);const shown=ids.slice(st.page*4,st.page*4+4).map(id=>l.versions.find(v=>v.id===id)).filter(Boolean);
  return '<p class="note">'+ids.length+' liked. Drop the ones you don\\'t want, Keep the one to use.'+(pages>1?' Showing '+(st.page*4+1)+' to '+(st.page*4+shown.length)+'. <button data-page="-1">‹</button> <button data-page="1">›</button>':'')+'</p><div class="grid">'+shown.map(v=>{const k=kept(l).includes(v.id);
   return '<div class="cc'+(k?' k':'')+foc(v.id)+'" data-vcard="'+v.id+'">'+shp(l,v.id)+'<div class="text" data-raw="'+esc(v.text)+'">'+mk(v.text)+'</div><div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span><button data-drop="'+v.id+'">Drop</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button></div></div>'}).join('')+'</div>'}
-function draw0(){const l=L();chips();$('#app').innerHTML=ctx(l)+(st.mode==='compare'?compare(l):cards(l))}
+function draw0(){const l=L();chips();$('#app').innerHTML=LV.view()==='paper'?'':ctx(l)+(st.mode==='compare'?compare(l):cards(l))}
 let E=null,D=null,hatsOn=localStorage.bvHats!=='off',hatSeq=0;
 Promise.all([import('/vendor/lib-embed/index.js'),import('/vendor/lib-embed/dom.js')]).then(([e,d])=>{E=e;D=d;const st=document.createElement('style');st.textContent=E.hatCss();document.head.append(st);draw()}).catch(()=>{});
 function markN(el){const ch=[...el.querySelectorAll('.cl-ch')];for(let i=0;i+2<ch.length;i++){if(ch[i].textContent==='['&&ch[i+1].textContent==='N'&&ch[i+2].textContent===']'){const m=document.createElement('mark');m.title='Unknown number: fill in or drop';ch[i].before(m);m.append(ch[i],ch[i+1],ch[i+2]);i+=2}}}
@@ -439,22 +753,21 @@ function hatify(){document.body.classList.toggle('hats',hatsOn&&!!E);const b=$('
  if(!hatsOn||!E)return;const els=[...document.querySelectorAll('.cc .text')].filter(el=>el.dataset.raw!=null);if(!els.length)return;
  const seq=++hatSeq;const lines=els.map(el=>el.dataset.raw.replace(/\\s+/g,' '));
  E.createSession(lines.join('\\n')).then(s=>{if(seq!==hatSeq)return;const by=E.hatsByLine(s.state().hats);els.forEach((el,i)=>{D.renderLine(el,lines[i],by.get(i));markN(el)})}).catch(e=>console.warn(e))}
-function draw(){draw0();hatify();const f=document.querySelector('.cc.focus');if(f&&f.scrollIntoView)f.scrollIntoView({block:'nearest',behavior:'smooth'})}
+function draw(){draw0();hatify();LV.sync();const f=document.querySelector('.cc.focus');if(f&&f.scrollIntoView)f.scrollIntoView({block:'nearest',behavior:'smooth'})}
 document.addEventListener('click',async e=>{const t=e.target.closest('button,.dot');if(!t)return;const d=t.dataset;
- if(d.go!==undefined)return go(+d.go);if(d.line)return go(st.line+ +d.line);if(d.mode){st.mode=d.mode;return draw()}
+ if(d.go!==undefined)return go(+d.go);if(d.line)return LV.step(+d.line);if(d.edit)return LV.editFrom(d.edit);if(d.mode){st.mode=d.mode;return draw()}
  if(d.v!==undefined){st.v=+d.v;return draw()}if(d.pass!==undefined){st.v++;return draw()}
  if(d.like)return toggleLike(d.like);
  if(d.keep)return toggleKeep(d.keep);if(d.drop)return toggleLike(d.drop);if(d.page){st.page=Math.max(0,st.page+ +d.page);return draw()}});
-document.addEventListener('submit',async e=>{e.preventDefault();const f=e.target;const t=f.querySelector('textarea').value.trim();if(!t)return;
- if(await post('/api/own',{ref:f.dataset.own,text:t})){const r=await fetch('/api/raw');const n=await r.json();Object.assign(S,n);st.mode='compare';draw()}});
 function fs(){if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen().catch(()=>{})}
 function fold(){document.body.classList.toggle('folded');localStorage.bvFold=document.body.classList.contains('folded')?'1':''}
-$('#fs').onclick=fs;$('#hats').onclick=()=>{hatsOn=!hatsOn;localStorage.bvHats=hatsOn?'on':'off';draw()};$('#fold').onclick=fold;$('#unfold').onclick=fold;if(localStorage.bvFold)document.body.classList.add('folded');
+$('#fs').onclick=fs;const flipHats=()=>{hatsOn=!hatsOn;localStorage.bvHats=hatsOn?'on':'off';LV.hats(hatsOn);draw()};$('#hats').onclick=flipHats;$('#fold').onclick=fold;$('#unfold').onclick=fold;if(localStorage.bvFold)document.body.classList.add('folded');
 document.addEventListener('fullscreenchange',()=>{$('#fs').textContent=document.fullscreenElement?'Exit full screen':'Full screen'});
-document.addEventListener('keydown',e=>{if(e.target.closest&&e.target.closest('textarea,input'))return;const l=L();const k=e.key.toLowerCase();
- if(k==='t'&&E){hatsOn=!hatsOn;localStorage.bvHats=hatsOn?'on':'off';draw()}else if(k==='f')fs();else if(k==='h')fold();else if(k==='j')go(st.line+1);else if(k==='k')go(st.line-1);else if(k==='c'){st.mode=st.mode==='compare'?'cards':'compare';draw()}
+document.addEventListener('keydown',e=>{if(e.target.closest&&e.target.closest('textarea,input'))return;if(e.metaKey||e.ctrlKey||e.altKey)return;const l=L();const k=e.key.toLowerCase();
+ if(k==='t'&&E)flipHats();else if(k==='f')fs();else if(k==='h')fold();else if(k==='j')LV.step(1);else if(k==='k')LV.step(-1);else if(LV.key(e,k))return;else if(k==='c'){st.mode=st.mode==='compare'?'cards':'compare';draw()}
  else if(/^[1-9]$/.test(k)){const v=l.versions.find(x=>x.id==='v'+k);if(v)toggleLike(v.id)}
- else if(k==='arrowright')go(st.line+1);else if(k==='arrowleft')go(st.line-1);});
+ else if(k==='arrowright')LV.step(1);else if(k==='arrowleft')LV.step(-1);});
+const LV=(${liveShell.toString()})({S,st,L,$,esc,post,LIVE,go,draw:()=>draw()});
 let seen=S.updated;
 setInterval(async()=>{try{const r=await fetch('/api/raw');if(!r.ok)return;const n=await r.json();if(n.updated===seen)return;seen=n.updated;
  const jump=n.focus&&n.focus.at!==(S.focus&&S.focus.at)?n.focus.line:n.last_update&&n.last_update.at!==(S.last_update&&S.last_update.at)?n.last_update.lines.at(-1):null;Object.assign(S,n);
@@ -532,65 +845,229 @@ function flag(argv, name, dflt) {
   return argv.includes(`--${name}`) ? true : dflt;
 }
 
-function serve(payloadPath, argv) {
-  const port = +flag(argv, 'port', 4390);
-  const host = flag(argv, 'host', '127.0.0.1');
-  const doSync = flag(argv, 'sync', false);
-  const keysMod = flag(argv, 'keys', null);
-  let keys = [];
-  const embedDir = resolve(String(flag(argv, 'embed', defaultEmbedDir())));
-  const root = flag(argv, 'cursorless', undefined) || undefined;
-  const keysReady = (keysMod ? import(resolve(String(keysMod))).then((m) => m.loadKeys({ root, embed: embedDir }))
-    : hasEmbed(embedDir) ? loadEmbedKeys({ embed: embedDir }) : Promise.resolve(loadCursorlessKeys({ root })))
-    .then((k) => { keys = k; }).catch((e) => console.error(`keys: ${e.message}`));
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const POSTS = new Set(['/api/accept', '/api/like', '/api/own', '/api/update', '/api/edit']);
+const HTML = 'text/html; charset=utf-8';
+
+/** The lines of the résumé as the beads have them now, each with its flags. */
+export function readLines(payloadPath, { resumeId = null, about = '' } = {}, live = resolveLive(payloadPath, resumeId)) {
+  return liveLines(live, { lines: payloadLines(live.payload), about, source: voiceSource() });
+}
+
+const sheetOf = (payload, format) => resolvePageFormat(format ?? payload.page_format, { profilePath: getProfilePath(), country: payload.country });
+
+/**
+ * The page's server, not yet listening. Bind it to 127.0.0.1: the page can
+ * rewrite beads, and the token it carries is only a secret from pages on other
+ * origins while nobody else can fetch it.
+ */
+export function bulletServer(payloadPath, {
+  resumeId = null, about = '', format = null, doSync = false, store = 'brain',
+  keys: givenKeys = null, keysMod = null, embedDir = defaultEmbedDir(), cursorlessRoot = undefined,
+  token = randomBytes(16).toString('hex'),
+} = {}) {
   const sc = sidecarPath(payloadPath);
+  if (!existsSync(sc)) {
+    const side = emptySidecar(payloadPath);
+    initSidecar(side, JSON.parse(readFileSync(payloadPath, 'utf8')));
+    writeJsonAtomic(sc, side);
+  }
+  let keys = givenKeys ?? [];
+  const ready = (givenKeys ? Promise.resolve(givenKeys)
+    : keysMod ? import(resolve(String(keysMod))).then((m) => m.loadKeys({ root: cursorlessRoot, embed: embedDir }))
+    : hasEmbed(embedDir) ? loadEmbedKeys({ embed: embedDir }) : Promise.resolve(loadCursorlessKeys({ root: cursorlessRoot })))
+    .then((k) => { keys = k; }).catch((e) => console.error(`keys: ${e.message}`));
   let syncTimer = null;
   const scheduleSync = () => {
     if (!doSync) return;
     clearTimeout(syncTimer);
     syncTimer = setTimeout(() => {
-      try { const s = loadSidecar(payloadPath); const r = syncBead(s, sc, { store: flag(argv, 'store', 'brain') }); writeJsonAtomic(sc, s); console.log(`synced ${r.id}`); } catch (e) { console.error(`sync failed: ${e.message}`); }
+      try { const s = loadSidecar(payloadPath); const r = syncBead(s, sc, { store }); writeJsonAtomic(sc, s); console.log(`synced ${r.id}`); } catch (e) { console.error(`sync failed: ${e.message}`); }
     }, 1500);
   };
-  const server = createServer((req, res) => {
-    const send = (code, type, body) => { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
+
+  // One read of the bead stores serves the paper, its poll and the lines for a moment; each read lists every store.
+  // It is held at least as long as it took, counted from its end, so a slow store is not read back to back
+  // and the server stays free to answer between reads. A save drops it.
+  let shown = null;
+  const live = () => {
+    if (!shown || Date.now() > shown.until) {
+      const began = Date.now();
+      const render = renderLive(payloadPath, { server: '', token, resumeId, tree: false, trigger: 'every 4s, bvnow from:body' });
+      shown = { until: Date.now() + Math.max(1500, Date.now() - began), render };
+    }
+    return shown.render;
+  };
+  /** The sidecar with a line for every line the résumé has now, each showing its current text. */
+  const sideNow = () => {
+    const side = loadSidecar(payloadPath);
+    let render;
+    try { render = live(); } catch { return side; }
+    const sources = () => JSON.stringify(side.lines.map((l) => [l.ref, l.source]));
+    const before = sources();
+    initSidecar(side, render.payload);
+    if (sources() !== before) { side.updated = now(); writeJsonAtomic(sc, side); }
+    return side;
+  };
+  const readBody = (req) => new Promise((ok, fail) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; if (raw.length > 1e5) { req.destroy(); fail(new Error('body too large')); } });
+    req.on('end', () => ok(raw));
+    req.on('error', fail);
+  });
+
+  const server = createServer(async (req, res) => {
+    const send = (code, type, body, extra = {}) => { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store', ...extra }); res.end(body); };
+    const json = (code, value) => send(code, 'application/json', JSON.stringify(value));
     try {
-      if (req.method === 'GET' && (req.url === '/' || req.url.startsWith('/?'))) return send(200, 'text/html; charset=utf-8', renderCards(loadSidecar(payloadPath), { keys }));
-      const vendor = req.method === 'GET' && /^\/vendor\/lib-embed\/([\w.-]+\.js(?:\.map)?)$/.exec(req.url);
-      if (vendor) { const f = join(embedDir, vendor[1]); return existsSync(f) ? send(200, f.endsWith('.map') ? 'application/json' : 'text/javascript; charset=utf-8', readFileSync(f)) : send(404, 'text/plain', 'no lib-embed build'); }
-      if (req.method === 'GET' && req.url === '/api/raw') return send(200, 'application/json', JSON.stringify(loadSidecar(payloadPath)));
-      if (req.method === 'GET' && req.url === '/api/state') return send(200, 'application/json', JSON.stringify(compact(loadSidecar(payloadPath), { full: true })));
-      if (req.method === 'POST' && ['/api/accept', '/api/like', '/api/own', '/api/update'].includes(req.url)) {
-        let raw = '';
-        req.on('data', (c) => { raw += c; if (raw.length > 1e5) req.destroy(); });
-        req.on('end', () => {
-          try {
-            const b = JSON.parse(raw || '{}');
-            const s = loadSidecar(payloadPath);
-            if (req.url === '/api/accept') setAccepted(s, b.ref, b.id, b.on !== false);
-            else if (req.url === '/api/like') setLiked(s, b.ref, b.id, b.on !== false);
-            else if (req.url === '/api/update') { const lines = applyUpdate(s, b, { keys }); writeJsonAtomic(sc, s); scheduleSync(); return send(200, 'application/json', JSON.stringify(compact(s, { full: false }).lines.filter((_, i) => lines.includes(i)).map((l) => ({ line: s.lines.findIndex((x) => x.ref === l.ref), lk: l.lk || [], kept: l.acc.map((a) => a.id) })))); }
-            else addOwn(s, b.ref, b.text, { pick: 'like' });
-            writeJsonAtomic(sc, s);
-            scheduleSync();
-            send(200, 'application/json', '{"ok":true}');
-          } catch (e) { send(400, 'text/plain', e.message); }
-        });
-        return undefined;
+      // Another site can point a name of its own at 127.0.0.1 and read this page, token included. A request not addressed to loopback is refused.
+      if (!LOOPBACK.has(String(req.headers.host || '').replace(/:\d+$/, ''))) return send(403, 'text/plain', 'this page answers on 127.0.0.1 only');
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const path = url.pathname;
+      if (req.method === 'GET') {
+        if (path === '/') return send(200, HTML, renderCards(sideNow(), { keys, token, about }));
+        if (path === '/paper') {
+          let r;
+          try { r = live(); } catch (e) { return send(503, HTML, `<!doctype html><meta charset="utf-8"><body style="font:15px/1.5 system-ui;padding:24px;color:#fff;background:#6f737a"><p>The paper view reads the bead stores, and they could not be read.</p><pre>${esc(e.message)}</pre></body>`); }
+          const sheet = sheetOf(r.payload, format);
+          return send(200, HTML, paperDoc(await printReady(r.html, { format: sheet, country: r.payload.country }), { format: sheet, embed: hasEmbed(embedDir) }));
+        }
+        if (path === '/poll') {
+          const a = pollAnswer(live(), { v: url.searchParams.get('v'), s: url.searchParams.get('s') });
+          return send(a.code, HTML, a.body, a.headers);
+        }
+        if (path === '/htmx.min.js') return send(200, 'text/javascript; charset=utf-8', readFileSync(HTMX_SRC));
+        const vendor = /^\/vendor\/lib-embed\/([\w.-]+\.js(?:\.map)?)$/.exec(path);
+        if (vendor) { const f = join(embedDir, vendor[1]); return existsSync(f) ? send(200, f.endsWith('.map') ? 'application/json' : 'text/javascript; charset=utf-8', readFileSync(f)) : send(404, 'text/plain', 'no lib-embed build'); }
+        if (path === '/api/raw') return json(200, loadSidecar(payloadPath));
+        if (path === '/api/state') return json(200, compact(loadSidecar(payloadPath), { full: true }));
+        if (path === '/api/lines') {
+          let r;
+          try { r = live(); } catch (e) { return json(503, { error: `The bead stores could not be read: ${e.message}` }); }
+          sideNow();
+          const subject = url.searchParams.has('about') ? url.searchParams.get('about') : about;
+          return json(200, { about: subject, lines: readLines(payloadPath, { about: subject }, r) });
+        }
+        return send(404, 'text/plain', 'not found');
       }
-      return send(404, 'text/plain', 'not found');
+      if (req.method !== 'POST' || !POSTS.has(path)) return send(404, 'text/plain', 'not found');
+      if (req.headers['x-lavish-token'] !== token) return send(403, 'text/plain', 'bad token');
+      try {
+        const b = JSON.parse(await readBody(req) || '{}');
+        if (path === '/api/edit') {
+          // A save is judged against the bead as it is now, not against a read from a moment ago.
+          shown = null;
+          const line = findLine(readLines(payloadPath, {}, live()), b.ref ?? b.line ?? b.bead);
+          const out = saveLine(line, b.text, { base: b.base, force: b.force === true, source: voiceSource() });
+          if (out.conflict) return json(409, out);
+          shown = null;
+          if (out.saved) console.log(`saved ${out.bead} (${line.ref})${out.lapsed ? '; its confirmation lapsed' : ''}`);
+          return json(200, out);
+        }
+        const s = loadSidecar(payloadPath);
+        if (path === '/api/update') {
+          const lines = applyUpdate(s, b, { keys });
+          writeJsonAtomic(sc, s);
+          scheduleSync();
+          return json(200, compact(s, { full: false }).lines.filter((_, i) => lines.includes(i)).map((l) => ({ line: s.lines.findIndex((x) => x.ref === l.ref), lk: l.lk || [], kept: l.acc.map((a) => a.id) })));
+        }
+        if (path === '/api/accept') setAccepted(s, b.ref, b.id, b.on !== false);
+        else if (path === '/api/like') setLiked(s, b.ref, b.id, b.on !== false);
+        else addOwn(s, b.ref, b.text, { pick: 'like' });
+        writeJsonAtomic(sc, s);
+        scheduleSync();
+        return json(200, { ok: true });
+      } catch (e) { return send(400, 'text/plain', e.message); }
     } catch (e) { return send(500, 'text/plain', e.message); }
   });
-  server.listen(port, host, () => console.log(`bullet versions: http://${host}:${port}/  (${sc})${hasEmbed(embedDir) ? `  cursorless: ${embedDir}` : `  hats: off (no lib-embed build in ${embedDir})`}`));
+  return { server, token, ready };
 }
 
-function main(argv) {
+function serve(payloadPath, argv) {
+  const port = +flag(argv, 'port', 4390);
+  const host = String(flag(argv, 'host', '127.0.0.1'));
+  if (!LOOPBACK.has(host)) throw new Error(`serve stays on 127.0.0.1: this page can rewrite beads, so --host=${host} is refused`);
+  const resumeId = flag(argv, 'resume', null);
+  const embedDir = resolve(String(flag(argv, 'embed', defaultEmbedDir())));
+  try {
+    if (!Object.keys(loadBindings(payloadPath).bindings).length) {
+      const { added } = bindPayload(payloadPath);
+      console.log(`no bead bindings yet: created ${added.length}`);
+    }
+  } catch (e) { console.error(`bindings: ${e.message}`); }
+  const { server } = bulletServer(payloadPath, {
+    resumeId: resumeId === true ? null : resumeId,
+    about: String(flag(argv, 'about', '') || ''),
+    format: flag(argv, 'format', null),
+    doSync: flag(argv, 'sync', false),
+    store: flag(argv, 'store', 'brain'),
+    keysMod: flag(argv, 'keys', null),
+    embedDir,
+    cursorlessRoot: flag(argv, 'cursorless', undefined) || undefined,
+  });
+  server.listen(port, '127.0.0.1', () => console.log(`bullet versions: http://127.0.0.1:${port}/  (${sidecarPath(payloadPath)})${hasEmbed(embedDir) ? `  cursorless: ${embedDir}` : `  hats: off (no lib-embed build in ${embedDir})`}`));
+}
+
+function printLine(l) {
+  console.log(`${String(l.n).padStart(2)}  ${l.status.padEnd(11)}  ${(l.hash ?? '-').padEnd(12)}  ${l.bead ?? 'no bead'}${l.editable ? '' : '  (read only)'}`);
+  console.log(`    ${l.text}`);
+  for (const f of l.flags) console.log(`    ! ${f.check}: ${f.problem}`);
+}
+
+async function main(argv) {
   if (argv.includes('--self-test')) return selfTest();
   const [cmd, file, ...rest] = argv;
-  if (!cmd || !file) { console.error('usage: node bullet-versions.mjs <init|add|show|accept|unaccept|own|render|serve|sync|apply> <payload.json> ...'); return 2; }
+  if (!cmd || !file) { console.error('usage: node bullet-versions.mjs <init|add|show|accept|unaccept|own|update|lines|edit|render|serve|sync|apply> <payload.json> ...'); return 2; }
   const payloadPath = resolve(file);
   const payload = JSON.parse(readFileSync(payloadPath, 'utf8'));
   const sc = sidecarPath(payloadPath);
+  const args = rest.filter((a) => !a.startsWith('--'));
+  const named = (name) => { const v = flag(rest, name, null); return typeof v === 'string' && v ? v : null; };
+  const resumeId = named('resume');
+
+  // These read the résumé from the beads and need no sidecar of versions.
+  if (cmd === 'serve') { serve(payloadPath, rest); return undefined; }
+  if (cmd === 'lines') {
+    const lines = readLines(payloadPath, { resumeId, about: named('about') ?? '' }).filter((l) => l.about);
+    if (flag(rest, 'json', false)) console.log(JSON.stringify(lines.map(({ n, ref, bead, status, hash, editable, why, flags, text }) => ({ n, ref, bead, status, hash, editable, ...(why ? { why } : {}), flags, text }))));
+    else lines.forEach(printLine);
+    return 0;
+  }
+  if (cmd === 'edit') {
+    const base = named('base');
+    const force = !!flag(rest, 'force', false);
+    if (!base && !force) {
+      console.error('edit needs --base=<hash>: the hash `lines` printed for this line when you read it, so a bead that changed since is not overwritten. --force saves regardless.');
+      return 2;
+    }
+    const typed = args.slice(1).join(' ');
+    if (!args[0] || !typed) { console.error('usage: node bullet-versions.mjs edit <payload.json> <line|ref|bead> <text|-> --base=<hash>   (- reads the text from stdin)'); return 2; }
+    const text = typed === '-' ? readFileSync(0, 'utf8') : typed;
+    const line = findLine(readLines(payloadPath, { resumeId }), args[0]);
+    const out = saveLine(line, text, { base, force, source: voiceSource() });
+    if (out.conflict) {
+      console.error(`not saved: ${line.bead} changed since hash ${base} was read.`);
+      console.error(`  it now reads (hash ${out.conflict.hash}): ${out.conflict.text}`);
+      console.error('  read it again with `lines`, or pass --force to save over it.');
+      return 3;
+    }
+    if (out.same) { console.log(`${line.bead} already reads this; nothing saved`); return 0; }
+    console.log(`saved ${out.bead}  ${line.ref}  hash ${out.now.hash}  ${out.now.status}`);
+    console.log(`  was: ${out.was.text}`);
+    console.log(`  now: ${out.now.text}`);
+    if (out.lapsed) console.log('  its confirmation was for the old wording and no longer applies; a person confirms the new text');
+    for (const f of out.flags) console.log(`  ! ${f.check}: ${f.problem}`);
+    return 0;
+  }
+  if (cmd === 'render' && flag(rest, 'paper', false)) {
+    const r = renderLive(payloadPath, { server: '', token: '', resumeId, tree: false });
+    const sheet = sheetOf(r.payload, named('format'));
+    const out = named('out') ?? `${payloadPath.replace(/\.json$/, '')}.paper.html`;
+    writeFileSync(out, paperDoc(await printReady(r.html, { format: sheet, country: r.payload.country }), { format: sheet, live: false }));
+    console.log(out);
+    return 0;
+  }
+
   let side = loadSidecar(payloadPath);
   if (cmd === 'init') {
     side ||= emptySidecar(payloadPath);
@@ -600,7 +1077,6 @@ function main(argv) {
     return 0;
   }
   if (!side) { console.error(`no sidecar yet: run  node bullet-versions.mjs init ${file}`); return 2; }
-  const args = rest.filter((a) => !a.startsWith('--'));
   switch (cmd) {
     case 'add': {
       const src = args[0] === '-' || !args[0] ? readFileSync(0, 'utf8') : readFileSync(resolve(args[0]), 'utf8');
@@ -622,15 +1098,22 @@ function main(argv) {
       writeJsonAtomic(sc, side);
       console.log(`accepted own wording for ${args[0]}`);
       return 0;
+    case 'update': {
+      const src = args[0] === '-' || !args[0] ? readFileSync(0, 'utf8') : readFileSync(resolve(args[0]), 'utf8');
+      const embedDir = resolve(String(flag(rest, 'embed', defaultEmbedDir())));
+      // A blob may name a card by its hat shape; without a lib-embed build only v-numbers resolve.
+      const keys = hasEmbed(embedDir) ? await loadEmbedKeys({ embed: embedDir }) : [];
+      const touched = applyUpdate(side, JSON.parse(src), { keys });
+      writeJsonAtomic(sc, side);
+      console.log(`updated line${touched.length === 1 ? '' : 's'} ${touched.join(', ')}`);
+      return 0;
+    }
     case 'render': {
       const out = flag(rest, 'out', sc.replace(/\.json$/, '.html'));
       writeFileSync(out, renderHtml(side));
       console.log(out);
       return 0;
     }
-    case 'serve':
-      serve(payloadPath, rest);
-      return undefined;
     case 'sync': {
       const r = syncBead(side, sc, { store: flag(rest, 'store', 'brain') });
       writeJsonAtomic(sc, side);
@@ -694,6 +1177,8 @@ function selfTest() {
   return 0;
 }
 
+export { main };
+
 if (isMainModule(import.meta.url)) {
-  try { const code = main(process.argv.slice(2)); if (code !== undefined) process.exitCode = code; } catch (e) { console.error(e.message); process.exitCode = 1; }
+  main(process.argv.slice(2)).then((code) => { if (code !== undefined) process.exitCode = code; }).catch((e) => { console.error(e.message); process.exitCode = 1; });
 }
