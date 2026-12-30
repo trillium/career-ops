@@ -171,12 +171,33 @@ function sharedCount(a, b) {
   return n;
 }
 
+function runWrapper(store, args, opts = {}) {
+  const exe = join(STORE_BIN, store);
+  if (!existsSync(exe)) throw new Error(`no wrapper at ${exe}`);
+  return execFileSync(exe, args, { encoding: 'utf8', ...opts });
+}
+
+let storeRunner = runWrapper;
+
+export function storeRun(store, args, opts) {
+  return storeRunner(store, args, opts);
+}
+
+/**
+ * Replace what storeRun calls, so a test can stand an in-memory store in for
+ * the wrappers. Returns the runner that was in place; pass nothing to restore
+ * the real wrappers.
+ */
+export function useStoreRunner(runner = runWrapper) {
+  const previous = storeRunner;
+  storeRunner = runner;
+  return previous;
+}
+
 /** Read one federated store's beads. Fail-soft: an unreadable store is skipped. */
 export function readStore(store, { timeout = 60000 } = {}) {
-  const exe = join(STORE_BIN, store);
-  if (!existsSync(exe)) return { store, ok: false, reason: `no wrapper at ${exe}`, beads: [] };
   try {
-    const out = execFileSync(exe, ['list', '--json'], { encoding: 'utf8', timeout, maxBuffer: 64 * 1024 * 1024 });
+    const out = storeRun(store, ['list', '--json'], { timeout, maxBuffer: 64 * 1024 * 1024 });
     const parsed = JSON.parse(out || '[]');
     if (!Array.isArray(parsed)) return { store, ok: false, reason: 'list --json was not an array', beads: [] };
     return { store, ok: true, beads: parsed };
@@ -191,11 +212,9 @@ export function readStore(store, { timeout = 60000 } = {}) {
  * `confirmed:*` label. Returns the new status. Throws on an unknown bead or store.
  */
 export function toggleConfirm(store, bead) {
-  const exe = join(STORE_BIN, store);
-  if (!existsSync(exe)) throw new Error(`no wrapper at ${exe}`);
   const { status, currentHash } = classifyBead(bead);
   const stale = (bead.labels || []).map(String).filter((l) => l.startsWith(CONFIRM_PREFIX));
-  const run = (...args) => execFileSync(exe, ['label', ...args], { encoding: 'utf8', timeout: 30000 });
+  const run = (...args) => storeRun(store, ['label', ...args], { timeout: 30000 });
   if (status === CONFIRMED) {
     for (const l of stale) run('remove', bead.id, l);
     return UNCONFIRMED;
@@ -204,6 +223,34 @@ export function toggleConfirm(store, bead) {
   for (const l of stale) run('remove', bead.id, l);
   run('add', bead.id, `${CONFIRM_PREFIX}${currentHash}`);
   return CONFIRMED;
+}
+
+/**
+ * Replace a bead's description. Labels are left alone on purpose: a
+ * `confirmed:<hash>` label is bound to the old wording, so it stops matching
+ * and the bead reads STALE until a person confirms the new text. Nothing here
+ * ever adds a confirmation.
+ */
+export function writeBeadText(store, beadId, text) {
+  storeRun(store, ['update', beadId, '-d', text], { timeout: 30000 });
+}
+
+/** One bead as the matcher reads it. */
+export function corpusRow(store, bead) {
+  const text = `${bead.title || ''}\n${bead.description || ''}`;
+  return {
+    id: bead.id,
+    store,
+    title: bead.title || '',
+    tokens: tokensOf(text),
+    // Matching targets the DESCRIPTION for bullets (the bullet text lives
+    // there) and the TITLE for frames (the frame's identity lives there).
+    titleTokens: tokensOf(bead.title || ''),
+    isFrame: /frame/i.test(bead.title || '') || /\bposition:/.test(bead.description || ''),
+    isResumeBullet: store === 'resume_bullets'
+      || (bead.labels || []).some((l) => l === 'resume-bullet' || l === 'resume_bullet'),
+    ...classifyBead(bead),
+  };
 }
 
 export function loadCorpus(stores) {
@@ -215,22 +262,7 @@ export function loadCorpus(stores) {
       failures.push(`${store}: ${r.reason}`);
       continue;
     }
-    for (const bead of r.beads) {
-      const text = `${bead.title || ''}\n${bead.description || ''}`;
-      corpus.push({
-        id: bead.id,
-        store,
-        title: bead.title || '',
-        tokens: tokensOf(text),
-        // Matching targets the DESCRIPTION for bullets (the bullet text lives
-        // there) and the TITLE for frames (the frame's identity lives there).
-        titleTokens: tokensOf(bead.title || ''),
-        isFrame: /frame/i.test(bead.title || '') || /\bposition:/.test(bead.description || ''),
-        isResumeBullet: store === 'resume_bullets'
-          || (bead.labels || []).some((l) => l === 'resume-bullet' || l === 'resume_bullet'),
-        ...classifyBead(bead),
-      });
-    }
+    for (const bead of r.beads) corpus.push(corpusRow(store, bead));
   }
   return { corpus, failures };
 }
