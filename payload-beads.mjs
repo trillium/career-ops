@@ -48,7 +48,7 @@ export function loadSidecar(payloadPath) {
   return { version: 1, bindings: s.bindings || {} };
 }
 
-function writeJsonAtomic(path, value) {
+export function writeJsonAtomic(path, value) {
   const tmp = `${path}.tmp`;
   writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n');
   renameSync(tmp, path);
