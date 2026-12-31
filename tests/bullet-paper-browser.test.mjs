@@ -11,7 +11,9 @@
 //     place: no document reloads, and the reader's place, selected line and
 //     unsaved wording are as they were;
 //   - a page whose server was restarted reloads itself onto the new one, and
-//     waits for its reader instead when a reload would lose unsaved wording.
+//     waits for its reader instead when a reload would lose unsaved wording;
+//   - on a wide window the menus and the editor sit beside the paper, which
+//     then has the window's whole height, and a whole sheet can be fitted in.
 //
 // The stores are in memory (tests/helpers/fake-bead-store.mjs) and the résumé
 // is made up; no real bead store is read or written.
@@ -111,8 +113,8 @@ test('the sheets break where the printed PDF breaks, bullet for bullet', { skip:
   assert.deepEqual([...new Set(shown.where.map(([, page]) => page))], [0, 1], 'the fixture really does break');
 });
 
-async function openPage({ view = 'paper' } = {}) {
-  const page = await browser.newPage({ viewport: { width: 1500, height: 1000 } });
+async function openPage({ view = 'paper', viewport = { width: 1500, height: 1000 } } = {}) {
+  const page = await browser.newPage({ viewport });
   await page.addInitScript((v) => { localStorage.bvView = v; }, view);
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -363,4 +365,76 @@ test('when its server is restarted the open page reloads itself, unless that wou
     own.server.close();
     own.server.closeAllConnections();
   }
+});
+
+test('on a wide window the menus and the editor sit beside the paper, which gets the whole height', { skip: NO_BROWSER }, async () => {
+  const wide = { width: 1728, height: 1080 };
+  const { page, frame, errors } = await openPage({ viewport: wide });
+  const boxes = () => page.evaluate(() => Object.fromEntries(['#paperwrap', 'header', '#dock', '#ed-text', '#ed-save'].map((sel) => {
+    const r = document.querySelector(sel).getBoundingClientRect();
+    return [sel, { left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom) }];
+  })));
+  const side = () => page.evaluate(() => [document.body.classList.contains('side'), document.querySelector('#side').textContent, localStorage.bvSide ?? null]);
+  const lineInPane = (ref) => page.evaluate((r) => {
+    const pane = document.querySelector('#paperwrap').getBoundingClientRect();
+    const inner = document.querySelector('#paper');
+    const z = inner.getBoundingClientRect().width / inner.offsetWidth;
+    const li = [...inner.contentDocument.querySelectorAll('li[data-ref]')].find((el) => el.dataset.ref === r).getBoundingClientRect();
+    const o = inner.getBoundingClientRect();
+    return o.top + li.top * z >= pane.top && o.top + li.bottom * z <= pane.bottom && o.left + li.left * z >= pane.left;
+  }, ref);
+  const mine = 'experience[4].bullets[4]';
+  await frame.click(`li[data-ref="${mine}"]`);
+  await page.waitForFunction(() => document.querySelector('#dk-id').textContent === 'Line 29');
+
+  // Nobody has chosen yet, and the window is far wider than it is tall: the panels take a column at the side.
+  assert.deepEqual(await side(), [true, 'Side panels on', null]);
+  const beside = await boxes();
+  assert.deepEqual([beside['#paperwrap'].top, beside['#paperwrap'].bottom, beside['#paperwrap'].left], [0, wide.height, 0], 'the paper has the window from top to bottom');
+  for (const panel of ['header', '#dock']) {
+    assert.ok(beside[panel].left >= beside['#paperwrap'].right, `${panel} starts where the paper's pane ends`);
+    assert.equal(beside[panel].right, wide.width);
+  }
+  assert.ok(beside.header.bottom <= beside['#dock'].top && beside['#dock'].bottom === wide.height, 'the menus above the editor, in one column');
+  const column = wide.width - beside['#dock'].left;
+  assert.ok(column >= 340 && column <= 440, `a column of ${column}px leaves the paper most of the width`);
+  for (const control of ['#ed-text', '#ed-save']) {
+    assert.ok(beside[control].left >= beside['#dock'].left && beside[control].right <= wide.width && beside[control].bottom <= wide.height, `${control} is inside the column and on screen`);
+  }
+  assert.ok(beside['#ed-text'].bottom - beside['#ed-text'].top >= 120, 'the editor is tall enough to read a bullet in a narrow column');
+  assert.ok(await lineInPane(mine), 'the selected line is in the pane');
+
+  // A whole sheet fits the pane: nothing of the page is below the fold.
+  await page.click('[data-zoom="page"]');
+  const whole = await page.evaluate(() => {
+    const pane = document.querySelector('#paperwrap');
+    const inner = document.querySelector('#paper');
+    const z = inner.getBoundingClientRect().width / inner.offsetWidth;
+    const sheet = inner.contentDocument.querySelector('.bv-sheet').getBoundingClientRect();
+    return { scrolls: pane.scrollHeight > pane.clientHeight, sheet: sheet.height * z, pane: pane.clientHeight, label: document.querySelector('#zoom').textContent };
+  });
+  assert.ok(!whole.scrolls && whole.sheet <= whole.pane && whole.sheet > whole.pane * 0.85, `a sheet ${Math.round(whole.sheet)}px tall in a pane of ${whole.pane}px`);
+  assert.match(whole.label, /^\d\d%$/);
+  await page.click('[data-zoom="fit"]');
+
+  // The reader puts the panels back above and below, and the page keeps to that.
+  await page.click('#side');
+  assert.deepEqual(await side(), [false, 'Side panels off', 'off']);
+  const stacked = await boxes();
+  assert.ok(stacked.header.left === 0 && stacked.header.right === wide.width && stacked['#dock'].right === wide.width, 'the panels span the window again');
+  assert.ok(stacked['#paperwrap'].top >= stacked.header.bottom && stacked['#paperwrap'].bottom <= stacked['#dock'].top, 'the paper is between them');
+  assert.ok(beside['#paperwrap'].bottom - beside['#paperwrap'].top > (stacked['#paperwrap'].bottom - stacked['#paperwrap'].top) * 1.3, 'beside, the paper had at least a third more height');
+  assert.ok(await lineInPane(mine), 'the selected line is still in the pane');
+  assert.equal(await page.evaluate(() => document.querySelector('#pages').textContent), ' · 2 pages');
+  await page.keyboard.press('s');
+  assert.deepEqual(await side(), [true, 'Side panels on', 'on']);
+
+  // With no choice made, the layout follows the window: a tall or narrow one keeps the panels above and below.
+  await page.evaluate(() => { delete localStorage.bvSide; });
+  await page.setViewportSize({ width: 1000, height: 1300 });
+  await page.waitForFunction(() => !document.body.classList.contains('side'));
+  await page.setViewportSize(wide);
+  await page.waitForFunction(() => document.body.classList.contains('side'));
+  assert.deepEqual(errors, []);
+  await page.close();
 });

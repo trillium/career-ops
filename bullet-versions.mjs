@@ -28,7 +28,14 @@
  * agent's `edit`, any other bead tool). lavish-live.mjs does the reading and
  * the repainting; this page adds no second copy of either.
  *
- * Editing: one editor, under the paper. It loads the selected line's bead
+ * Layout: the paper is a portrait page, and menus above it with an editor
+ * below take a third of a wide window's height from it. On a window much
+ * wider than it is tall they sit in one column beside the paper instead, which
+ * then has the whole height (`Side panels`, or S; a choice made there is kept,
+ * and until one is made the layout follows the window). `Page` zoom fits a
+ * whole sheet in the pane.
+ *
+ * Editing: one editor, under the paper or beside it. It loads the selected line's bead
  * text; Save writes that bead (lib/bullet-live.mjs) and Add keeps the wording
  * as one more version instead. A save never confirms: the bead's
  * `confirmed:<hash>` label is for the old wording, so the line reads STALE
@@ -467,8 +474,20 @@ function liveShell(app) {
 
   function scale() {
     if (!size) return 1;
-    if (zoom === 'fit') return Math.max(0.3, Math.min(2, (wrap.clientWidth - 2) / (size.sheet.w + 48)));
+    const across = (wrap.clientWidth - 2) / (size.sheet.w + 48);
+    if (zoom === 'fit') return Math.max(0.3, Math.min(2, across));
+    // The whole sheet, with the caption under it: nothing of the page is below the pane.
+    if (zoom === 'page') return Math.max(0.3, Math.min(2, across, (wrap.clientHeight - 2) / size.h));
     return +zoom || 1;
+  }
+  // The panels sit beside the paper once the reader says so, and until they have, whenever the window is wide
+  // enough to spare the width: a portrait page loses nothing to a column at its side and a third of a wide
+  // window's height to panels above and below it.
+  const sideOn = () => (localStorage.bvSide ? localStorage.bvSide === 'on' : window.innerWidth >= 1200 && window.innerWidth >= window.innerHeight * 1.3);
+  function place() {
+    const on = sideOn();
+    document.body.classList.toggle('side', on);
+    $('#side').textContent = on ? 'Side panels on' : 'Side panels off';
   }
   function fitZoom() {
     if (!size) return;
@@ -688,12 +707,15 @@ function liveShell(app) {
   for (const b of document.querySelectorAll('[data-zoom]')) {
     b.addEventListener('click', () => {
       const z = b.dataset.zoom;
-      setZoom(z === 'fit' ? 'fit' : z === '1' ? 1 : Math.max(0.3, Math.min(3, Math.round((scale() + +z) * 10) / 10)));
+      setZoom(z === 'fit' || z === 'page' ? z : z === '1' ? 1 : Math.max(0.3, Math.min(3, Math.round((scale() + +z) * 10) / 10)));
     });
   }
   $('#marks').addEventListener('click', () => { marksOn = !marksOn; localStorage.bvMarks = marksOn ? 'on' : 'off'; $('#marks').textContent = marksOn ? 'Marks on' : 'Marks off'; pushMarks(); });
   $('#marks').textContent = marksOn ? 'Marks on' : 'Marks off';
-  window.addEventListener('resize', () => { fitZoom(); tell(false); });
+  const flipSide = () => { localStorage.bvSide = sideOn() ? 'off' : 'on'; place(); fitZoom(); reveal(); tell(false); };
+  $('#side').addEventListener('click', flipSide);
+  place();
+  window.addEventListener('resize', () => { place(); fitZoom(); tell(false); });
   // Scrolls do not bubble, so they are caught on the way down: the paper's pane, or the cards.
   for (const type of ['pointerdown', 'keydown', 'scroll']) document.addEventListener(type, () => tell(true), true);
 
@@ -742,6 +764,7 @@ function liveShell(app) {
       if (k === 'p') { setView(view === 'paper' ? 'versions' : 'paper'); return true; }
       if (k === 'e') { e.preventDefault(); ta.focus(); return true; }
       if (k === 'm') { $('#marks').click(); return true; }
+      if (k === 's') { flipSide(); return true; }
       if (view !== 'paper') return false;
       if (k === '+' || k === '=') { setZoom(Math.min(3, Math.round((scale() + 0.1) * 10) / 10)); return true; }
       if (k === '-') { setZoom(Math.max(0.3, Math.round((scale() - 0.1) * 10) / 10)); return true; }
@@ -810,13 +833,20 @@ details{font-size:14px;color:var(--mute);margin:2px 0 8px}details ul{margin:4px 
 .note{color:var(--mute);font-size:14px;margin:6px 0}body.hats .cc .text{line-height:1.85}.vid{font-weight:700;color:var(--ink);font-size:15px}.lid{font-weight:800;color:var(--ink);margin-right:8px;font-size:26px;vertical-align:middle}.cc .vid{font-size:18px}
 mark{background:var(--warnbg);color:var(--warn);padding:0 3px;border-radius:3px}
 .keys{font-size:12px;color:var(--mute);text-align:center;margin-top:8px}kbd{border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:11px}
+body.side{--side:clamp(340px,26vw,440px);display:grid;grid-template-columns:minmax(0,1fr) var(--side);grid-template-rows:auto minmax(0,1fr)}
+body.side #paperpane,body.side main{grid-column:1;grid-row:1/3}body.side main{max-width:none}
+body.side header{grid-column:2;grid-row:1;border-left:1px solid var(--line);padding:10px 14px;max-height:50vh;overflow:auto}body.side .tools{margin-left:0}
+body.side #dock{grid-column:2;grid-row:2;border-top:0;border-left:1px solid var(--line);padding:10px 14px 12px;display:flex;flex-direction:column;min-height:0;overflow:auto}
+body.side .dk-head{flex-wrap:wrap}body.side .dk-head .sp{display:none}body.side .dk-head [data-line="-1"]{order:1}body.side .dk-id{order:2;flex:1;text-align:center}body.side .dk-head [data-line="1"]{order:3}body.side .dk-head .where{order:4;flex:1 1 100%}body.side .beadchip{order:5}body.side #dk-versions{order:6;margin-left:auto}
+body.side #ed{flex-direction:column;align-items:stretch;flex:1;min-height:160px}body.side #ed textarea{flex:1;min-height:120px;resize:none}body.side .ed-btns{flex-direction:row;flex-wrap:wrap}
+body.side .float{right:calc(var(--side) + 14px)}
 </style></head><body>
 <header><div class="full"><h1>Bullet versions</h1><span class="meta">${esc(side.payload)}${side.review_bead ? ` · bead ${esc(side.review_bead)}` : ''}</span></div>
 <span class="meta"><span id="kept"></span><span id="pages"></span></span><div class="chips full" id="chips"></div>
 <div class="tools"><span class="seg"><button data-view="paper" title="The résumé at paper size (P)">Paper</button><button data-view="versions" title="The versions of one line (P)">Versions</button></span>
 <label class="about" title="Put the lines on a subject forward: other lines dim and line stepping skips them">About <input id="about" size="10" placeholder="e.g. testing"> <span id="aboutn"></span></label>
-<span class="zoomer"><button data-zoom="-0.1" title="Smaller (-)">−</button><span id="zoom">100%</span><button data-zoom="0.1" title="Larger (+)">+</button><button data-zoom="fit" title="Fit the sheet to the pane (0)">Fit</button><button data-zoom="1" title="Paper size">100%</button></span>
-<button id="marks" title="Status dots beside each line (M)">Marks on</button><button id="fold" title="Fold the header (H)">Fold header</button><button id="hats" title="Cursorless hats on the words (T)">Hats</button><button id="fs" title="Full screen (F)">Full screen</button></div></header>
+<span class="zoomer"><button data-zoom="-0.1" title="Smaller (-)">−</button><span id="zoom">100%</span><button data-zoom="0.1" title="Larger (+)">+</button><button data-zoom="fit" title="Fit the sheet to the pane (0)">Fit</button><button data-zoom="page" title="The whole sheet in the pane">Page</button><button data-zoom="1" title="Paper size">100%</button></span>
+<button id="side" title="Tabloid (wide window) layout: the menus and the editor beside the paper, not above and below it (S)">Side panels off</button><button id="marks" title="Status dots beside each line (M)">Marks on</button><button id="fold" title="Fold the header (H)">Fold header</button><button id="hats" title="Cursorless hats on the words (T)">Hats</button><button id="fs" title="Full screen (F)">Full screen</button></div></header>
 <button id="unfold" class="float" title="Show the header (H)">☰ Header</button>
 <section id="paperpane"><div id="paperwrap"><div id="paperzoom"><iframe id="paper" src="/paper" title="The résumé at paper size"></iframe></div></div></section>
 <main id="app"></main>
@@ -845,7 +875,7 @@ function ctx(l){const c=(l.claims||[]).map(c=>'<li><span class="basis'+(c.basis=
 function cards(l){if(!l.versions.length)return '<div class="stage"><p class="note">No versions yet for this line.</p></div>';
  return '<div class="grid all">'+l.versions.map(v=>{const on=liked(l).includes(v.id),k=kept(l).includes(v.id);
   return '<div class="cc'+(k?' k':on?' l':'')+foc(v.id)+'" data-vcard="'+v.id+'">'+shp(l,v.id)+'<div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span></div><div class="text" data-raw="'+esc(v.text)+'">'+mk(v.text)+'</div><div class="row"><span class="sp"></span><button data-like="'+v.id+'" class="'+(on?'on':'')+'">'+(on?'♥ Liked':'♡ Like')+'</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button><button data-edit="'+v.id+'" title="Load this wording into the editor below">Edit from this</button></div></div>'}).join('')+'</div>'
- +'<div class="keys"><kbd>1</kbd>–<kbd>9</kbd> like that version · <kbd>C</kbd> compare liked · <kbd>J</kbd>/<kbd>K</kbd> next/previous line · <kbd>P</kbd> paper · <kbd>E</kbd> edit · <kbd>F</kbd> full screen · <kbd>H</kbd> fold header</div>'}
+ +'<div class="keys"><kbd>1</kbd>–<kbd>9</kbd> like that version · <kbd>C</kbd> compare liked · <kbd>J</kbd>/<kbd>K</kbd> next/previous line · <kbd>P</kbd> paper · <kbd>E</kbd> edit · <kbd>S</kbd> side panels · <kbd>F</kbd> full screen · <kbd>H</kbd> fold header</div>'}
 function shp(l,id){const k=SH[l.versions.findIndex(v=>v.id===id)];if(!k)return '';return '<span class="shape" title="Say: '+esc(k.spoken)+'">'+k.svg+'<span>'+esc(k.spoken)+'</span></span>'}
 function foc(id){return S.focus&&S.focus.line===st.line&&S.focus.id===id?' focus':''}
 function compare(l){const ids=liked(l);if(!ids.length)return '<div class="stage"><p class="note">Nothing liked on this line yet. Go through the cards and Like the ones worth a second look.</p><button data-mode="cards">Back to cards</button></div>';
