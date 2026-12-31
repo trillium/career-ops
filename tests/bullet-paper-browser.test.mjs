@@ -9,7 +9,9 @@
 //   - the open page tells its server what its reader has selected and has on
 //     screen, and a save made through the page's tool lands in the open page in
 //     place: no document reloads, and the reader's place, selected line and
-//     unsaved wording are as they were.
+//     unsaved wording are as they were;
+//   - a page whose server was restarted reloads itself onto the new one, and
+//     waits for its reader instead when a reload would lose unsaved wording.
 //
 // The stores are in memory (tests/helpers/fake-bead-store.mjs) and the résumé
 // is made up; no real bead store is read or written.
@@ -321,4 +323,44 @@ test('a save made through the tool lands in the open page in place, and the page
   assert.ok(!fx.stores.calls.some(([, cmd]) => cmd === 'label'), 'and none of it touched a label');
   assert.deepEqual(errors, []);
   await page.close();
+});
+
+test('when its server is restarted the open page reloads itself, unless that would lose unsaved wording', { skip: NO_BROWSER }, async () => {
+  // A server of its own, so that restarting it is nobody else's business.
+  let own = bulletServer(fx.payloadPath, { keys: [] });
+  await new Promise((ok) => { own.server.listen(0, '127.0.0.1', ok); });
+  const { port } = own.server.address();
+  const restart = async () => {
+    own.stop();
+    own.server.close();
+    own.server.closeAllConnections();
+    own = bulletServer(fx.payloadPath, { keys: [] });
+    await new Promise((ok) => { own.server.listen(port, '127.0.0.1', ok); });
+  };
+  const open = async () => {
+    const page = await browser.newPage({ viewport: { width: 1500, height: 1000 } });
+    await page.goto(`http://127.0.0.1:${port}/`);
+    await page.waitForFunction(() => document.querySelector('#dk-bead').textContent.length > 0);
+    return page;
+  };
+  try {
+    // The restarted server has a new token; a page left on the old one could save nothing.
+    const idle = await open();
+    await restart();
+    await idle.waitForFunction((token) => LIVE.token === token, own.token, { timeout: 15000 });
+    await idle.waitForFunction(() => document.querySelector('#dk-bead').textContent.length > 0);
+    await idle.close();
+
+    const busy = await open();
+    await busy.fill('#ed-text', 'A wording I have not saved.');
+    await busy.evaluate(() => { window.sameDocument = true; });
+    await restart();
+    await busy.waitForFunction(() => document.querySelector('#dk-msg').textContent === 'The page was restarted. Copy your unsaved wording, then reload.', null, { timeout: 15000 });
+    assert.deepEqual([await busy.evaluate(() => window.sameDocument), await busy.inputValue('#ed-text')], [true, 'A wording I have not saved.']);
+    await busy.close();
+  } finally {
+    own.stop();
+    own.server.close();
+    own.server.closeAllConnections();
+  }
 });

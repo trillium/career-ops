@@ -65,7 +65,9 @@
  * each copy holds a request open that the server answers when something is
  * saved through it, and the paper takes the changed texts in place. Nothing
  * reloads, so the reader keeps their place, their selected line and their
- * unsaved wording.
+ * unsaved wording. The one reload left is the page's own: a copy that finds
+ * `serve` was restarted (its token is the old server's) loads the new page,
+ * unless that would lose unsaved wording, in which case it says so and waits.
  *
  * The server binds 127.0.0.1 only, answers only requests addressed to a
  * loopback name, and takes a POST only with the page's token (the same
@@ -1263,10 +1265,10 @@ function serve(payloadPath, argv) {
     cursorlessRoot: flag(argv, 'cursorless', undefined) || undefined,
   });
   server.listen(port, '127.0.0.1', () => {
-    const file = writePageFile(payloadPath, { port, token });
+    const file = writePageFile(payloadPath, { port: server.address().port, token });
     // A page file that outlives its server would send `page` to a dead port, or to whatever listens there next.
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { rmSync(file, { force: true }); process.exit(0); });
-    console.log(`bullet versions: http://127.0.0.1:${port}/  (${sidecarPath(payloadPath)})${hasEmbed(embedDir) ? `  cursorless: ${embedDir}` : `  hats: off (no lib-embed build in ${embedDir})`}`);
+    console.log(`bullet versions: http://127.0.0.1:${server.address().port}/  (${sidecarPath(payloadPath)})${hasEmbed(embedDir) ? `  cursorless: ${embedDir}` : `  hats: off (no lib-embed build in ${embedDir})`}`);
   });
 }
 
