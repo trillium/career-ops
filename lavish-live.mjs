@@ -87,30 +87,38 @@ function buildCvHtml(payload) {
   }
 }
 
-/** The résumé as the beads say it NOW, in render order: the payload and sidecar after every bead-owned transform. Pure apart from reading beads. */
-export function resolveLive(payloadPath, resumeId = null) {
+/**
+ * The résumé as the beads say it NOW, in render order: the payload and sidecar after every bead-owned transform. Pure apart from reading beads.
+ *
+ * `from` replaces what is otherwise read: `idx` and `resumeBead` (a read of the
+ * stores already made) and `payload` (the payload file's content). A caller
+ * that passes all three reads no store; lib/bullet-fields.mjs does, to learn
+ * where each text of the resolved payload came from.
+ */
+export function resolveLive(payloadPath, resumeId = null, from = {}) {
   const rawSide = loadSidecar(payloadPath);
-  const idx = beadIndex();
+  const idx = from.idx ?? beadIndex();
+  const warn = from.warn ?? ((message) => console.warn(message));
   // The résumé bead is the authority: its manifest's careerSummary beats a frozen sidecar binding.
-  const resumeBead = resumeId ? loadResumeBead(resumeId) : null;
+  const resumeBead = !resumeId ? null : from.resumeBead !== undefined ? from.resumeBead : loadResumeBead(resumeId);
   const summarised = resumeId ? withManifestSummary(rawSide, manifestSummaryBead(resumeBead), resumeId) : rawSide;
   // The page shows what the beads say NOW: bound bullets and the summary take
   // their bead's current description. The payload on disk is not touched.
-  const diskPayload = JSON.parse(readFileSync(payloadPath, 'utf8'));
+  const diskPayload = from.payload ?? JSON.parse(readFileSync(payloadPath, 'utf8'));
   // ...and the résumé bead's manifest owns which jobs show and in what order.
   const ordered = resumeId ? withManifestExperience(diskPayload, summarised, manifestExperienceBeads(resumeBead)) : { payload: diskPayload, side: summarised, missing: [], dropped: [] };
-  if (ordered.missing.length) console.warn(`⚠ manifest lists job bead(s) with no payload entry to render: ${ordered.missing.join(', ')}`);
+  if (ordered.missing.length) warn(`⚠ manifest lists job bead(s) with no payload entry to render: ${ordered.missing.join(', ')}`);
   // Each job's frame bead owns the order of its bullets (metadata.bullets).
   if (resumeBead) {
     const frames = Object.fromEntries(manifestExperienceBeads(resumeBead).map((id) => [id, frameBulletIds(idx.get(id)?.bead) || []]));
     const dups = findDuplicateBeads(JSON.parse(resumeBead.description || '{}'), frames);
-    for (const d of dups) console.warn(`⚠ DUPLICATE bead ${d.bead} listed ${d.where.length}x: ${d.where.join(', ')}`);
+    for (const d of dups) warn(`⚠ DUPLICATE bead ${d.bead} listed ${d.where.length}x: ${d.where.join(', ')}`);
   }
   const pruned = resumeBead ? withManifestEmptySections(ordered.payload, ordered.side, JSON.parse(resumeBead.description || '{}').sections) : ordered;
   const awarded = resumeBead ? withManifestAwards(pruned.payload, pruned.side, JSON.parse(resumeBead.description || '{}').sections, idx) : { ...pruned, missing: [] };
-  if (awarded.missing.length) console.warn(`⚠ manifest awards list bead(s) that cannot be read: ${awarded.missing.join(', ')}`);
+  if (awarded.missing.length) warn(`⚠ manifest awards list bead(s) that cannot be read: ${awarded.missing.join(', ')}`);
   const withBullets = withFrameBullets(awarded.payload, awarded.side, idx);
-  if (withBullets.missing.length) console.warn(`⚠ a job bead lists bullet bead(s) with no payload bullet to render: ${withBullets.missing.join(', ')}`);
+  if (withBullets.missing.length) warn(`⚠ a job bead lists bullet bead(s) with no payload bullet to render: ${withBullets.missing.join(', ')}`);
   const rawPayload = withFrameFields(withBullets.payload, withBullets.side, idx);
   const side = withBullets.side;
   const headerBead = side.bindings.candidate?.bead ? idx.get(side.bindings.candidate.bead)?.bead : null;
@@ -121,7 +129,7 @@ export function resolveLive(payloadPath, resumeId = null) {
 /**
  * One full render. Returns the page html plus every tagged element as
  * { id, html } so /poll can resend exactly those elements out of band, and the
- * resolved payload, sidecar and bead index the html was built from.
+ * resolved payload, sidecar, bead index and résumé bead the html was built from.
  *
  * `tree: false` leaves the bead tree out and skips its type-label sync, so a
  * caller that only shows the résumé writes nothing to a bead by rendering.
@@ -275,7 +283,7 @@ export function renderLive(payloadPath, { server, token, resumeId = null, tree: 
     .replace('</body>', `${treeHtml}${poller(false)}${treeHtml ? TREE_JS : ''}</body>`);
 
   const oob = () => `${elements.map((e) => e.html.replace(/^<(\w+)/, '<$1 hx-swap-oob="outerHTML"')).join('\n')}\n${poller(true)}`;
-  return { html, version, struct, oob, tally, drift, payload, side, idx };
+  return { html, version, struct, oob, tally, drift, payload, side, idx, resumeBead };
 }
 
 /**

@@ -21,7 +21,9 @@ import { hashOf } from '../../resume-beads.mjs';
 export const STORES = ['resume_bullets', 'projects', 'employment', 'education', 'career'];
 
 export function fakeStores(initial = {}) {
-  const data = Object.fromEntries(STORES.map((s) => [s, (initial[s] || []).map((b) => ({ labels: [], ...b }))]));
+  // The résumé stores, plus any other a suite names (`resumes`, for a résumé bead's manifest).
+  const names = [...new Set([...STORES, ...Object.keys(initial)])];
+  const data = Object.fromEntries(names.map((s) => [s, (initial[s] || []).map((b) => ({ labels: [], ...b }))]));
   const calls = [];
   const find = (store, id) => {
     const bead = data[store].find((b) => b.id === id);
@@ -55,9 +57,9 @@ export function fakeStores(initial = {}) {
   return {
     run,
     calls,
-    bead: (id) => STORES.flatMap((s) => data[s]).find((b) => b.id === id),
+    bead: (id) => names.flatMap((s) => data[s]).find((b) => b.id === id),
     /** A change made by someone else: straight into the store, past the code under test. */
-    rewrite(id, description) { STORES.flatMap((s) => data[s]).find((b) => b.id === id).description = description; },
+    rewrite(id, description) { names.flatMap((s) => data[s]).find((b) => b.id === id).description = description; },
     writes: () => calls.filter(([, cmd]) => cmd !== 'list' && cmd !== 'show'),
   };
 }
@@ -77,8 +79,15 @@ const JOBS = ['Northwind Tools', 'Fabrikam Labs', 'Contoso Health', 'Tailspin Ap
  * temp folder. Every bullet is bound to a résumé-bullet bead holding the same
  * text; `rb-0-0` starts CONFIRMED. `jobs` × `perJob` sets the length: 2 × 3
  * fits one sheet, 6 × 6 needs two.
+ *
+ * `framed` adds the beads a résumé bead brings with it: a frame bead per job
+ * (`job-<i>`, CONFIRMED) that states its title, company and place, a header
+ * bead, a summary bead that is a `careerSummary:` block, and the résumé bead
+ * `resume-1`, whose manifest lists the jobs in the reverse of the payload
+ * file's order. Each frame states a title of its own, so a test can tell the
+ * bead's text from the file's.
  */
-export function fixtureResume({ jobs = 2, perJob = 3 } = {}) {
+export function fixtureResume({ jobs = 2, perJob = 3, framed = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'bullet-live-'));
   const beads = [];
   const bindings = {};
@@ -105,8 +114,27 @@ export function fixtureResume({ jobs = 2, perJob = 3 } = {}) {
     education: [{ title: 'B.S. Computer Science', org: 'State University', year: '2010' }],
     skills: [{ category: 'Tools', items: ['Vitest', 'Playwright', 'Postgres'] }],
   };
+  const stores = { resume_bullets: beads };
+  if (framed) {
+    stores.employment = experience.map((e, i) => {
+      const description = `workExperience:\n  - position: Staff Engineer ${i}\n    company: ${e.company}\n    location: Remote\n`;
+      bindings[`experience[${i}]#frame`] = { bead: `job-${i}`, source: 'fixture' };
+      return { id: `job-${i}`, title: `${e.company} frame`, description, labels: [`confirmed:${hashOf(description)}`] };
+    });
+    bindings.candidate = { bead: 'header-1', source: 'fixture' };
+    bindings.summary = { bead: 'summary-1', source: 'fixture' };
+    stores.career = [
+      { id: 'header-1', title: 'Header', description: 'header:\n  name: Alex Example\n  title:\n    - Software Engineer\n    - Test Lead\n  contacts:\n    - kind: email\n      label: alex@example.com\n    - kind: location\n      label: Springfield\n    - kind: github\n      label: github.com/alex-example\n      url: https://github.com/alex-example\n' },
+      { id: 'summary-1', title: 'Summary', description: `careerSummary:\n  - title: Experience\n    text: ${payload.summary}\n  - title: Focus\n    text: Test tooling\n` },
+    ];
+    stores.resumes = [{
+      id: 'resume-1',
+      title: 'Example résumé',
+      description: JSON.stringify({ sections: { careerSummary: [{ bead: 'summary-1' }], workExperience: experience.map((_, i) => ({ bead: `job-${i}` })).reverse() } }),
+    }];
+  }
   const payloadPath = join(dir, 'payload-example.json');
   writeFileSync(payloadPath, `${JSON.stringify(payload, null, 2)}\n`);
   writeFileSync(join(dir, 'payload-example.beads.json'), `${JSON.stringify({ version: 1, bindings }, null, 2)}\n`);
-  return { dir, payloadPath, payload, stores: fakeStores({ resume_bullets: beads }) };
+  return { dir, payloadPath, payload, stores: fakeStores(stores) };
 }

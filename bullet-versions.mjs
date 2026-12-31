@@ -28,7 +28,14 @@
  * agent's `edit`, any other bead tool). lavish-live.mjs does the reading and
  * the repainting; this page adds no second copy of either.
  *
- * Editing: one editor, under the paper. It loads the selected line's bead
+ * Layout: the paper is a portrait page, and menus above it with an editor
+ * below take a third of a wide window's height from it. On a window much
+ * wider than it is tall they sit in one column beside the paper instead, which
+ * then has the whole height (`Side panels`, or S; a choice made there is kept,
+ * and until one is made the layout follows the window). `Page` zoom fits a
+ * whole sheet in the pane.
+ *
+ * Editing: one editor, under the paper or beside it. It loads the selected line's bead
  * text; Save writes that bead (lib/bullet-live.mjs) and Add keeps the wording
  * as one more version instead. A save never confirms: the bead's
  * `confirmed:<hash>` label is for the old wording, so the line reads STALE
@@ -45,10 +52,35 @@
  * e.g. `--about=testing` or `--about="testing, vitest, QA"`: other lines dim
  * and line stepping skips them.
  *
+ * The page's own tool: an agent working beside the reader asks the page where
+ * the reader is, and saves through it. Each open copy of the page tells the
+ * server what it shows (the selected line, the texts inside the pane, the
+ * editor's unsaved wording, any highlighted text), and `page` reads that back
+ * with each line's hash:
+ *
+ *   node bullet-versions.mjs page <payload.json>
+ *   node bullet-versions.mjs page <payload.json> set selected "New wording." --base=<hash>
+ *   node bullet-versions.mjs page <payload.json> set experience[1].role "Staff Engineer" --base=<hash>
+ *
+ * `set` saves any text the page shows (a field, lib/bullet-fields.mjs) to the
+ * place the page reads it from: a line to its bead, a job's title, company or
+ * place to its frame bead, the name and contacts to the header bead, anything
+ * else to the payload file. It keeps a line's rules: a stale `--base` is
+ * refused and nothing is ever confirmed. `page` talks to the running server
+ * (found through <payload>.page.json, written by `serve`), so a line number
+ * means what it means on the page, and the save is on every open copy at once:
+ * each copy holds a request open that the server answers when something is
+ * saved through it, and the paper takes the changed texts in place. Nothing
+ * reloads, so the reader keeps their place, their selected line and their
+ * unsaved wording. The one reload left is the page's own: a copy that finds
+ * `serve` was restarted (its token is the old server's) loads the new page,
+ * unless that would lose unsaved wording, in which case it says so and waits.
+ *
  * The server binds 127.0.0.1 only, answers only requests addressed to a
  * loopback name, and takes a POST only with the page's token (the same
- * X-Lavish-Token guard lavish-live.mjs uses). The command line needs no token:
- * it writes the sidecar and the beads directly and the open page follows.
+ * X-Lavish-Token guard lavish-live.mjs uses). `lines` and `edit` need no
+ * token: they write the sidecar and the beads directly and the open page
+ * follows at its next poll.
  *
  * Refs are the ones payload-beads.mjs and resume-beads.mjs use: `summary` and
  * `experience[i].bullets[j]`, so a line here, its bead binding and its approval
@@ -90,6 +122,9 @@
  *   node bullet-versions.mjs update <payload.json> <blob.json|->  record choices (see applyUpdate)
  *   node bullet-versions.mjs lines  <payload.json> [--resume=<id>] [--about=testing] [--json]   the lines as the beads have them now
  *   node bullet-versions.mjs edit   <payload.json> <line|ref|bead> <text|-> --base=<hash> [--force] [--resume=<id>]   save a line's text to its bead
+ *   node bullet-versions.mjs page   <payload.json> [look] [--json]                           where the reader of the open page is: selected line, lines and fields on screen
+ *   node bullet-versions.mjs page   <payload.json> fields [--json]                           every field of the page with its hash and home
+ *   node bullet-versions.mjs page   <payload.json> set <field|line|bead|selected> <text|-> --base=<hash> [--force] [--json]   save a field through the open page (`set about <subject>` needs no base)
  *   node bullet-versions.mjs render <payload.json> [--out=file.html]
  *   node bullet-versions.mjs render <payload.json> --paper [--resume=<id>] [--format=letter|a4] [--out=file.html]   a static copy of the paper view
  *   node bullet-versions.mjs serve  <payload.json> [--port=4390] [--resume=<id>] [--about=testing] [--format=letter|a4] [--sync] [--embed=cursorless/packages/lib-embed/dist] [--cursorless=~/code/cursorless] [--keys=other-keyset.mjs]
@@ -109,12 +144,13 @@
 
 import { execFileSync } from 'child_process';
 import { randomBytes } from 'crypto';
-import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'fs';
+import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { createServer } from 'http';
 import { homedir } from 'os';
 import { basename, dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { pollAnswer, renderLive, resolveLive } from './lavish-live.mjs';
+import { findField, pageFields, pathMarked, saveField } from './lib/bullet-fields.mjs';
 import { findLine, liveLines, saveLine, voiceSource } from './lib/bullet-live.mjs';
 import { paperDoc, printReady } from './lib/bullet-paper.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
@@ -426,13 +462,32 @@ function liveShell(app) {
   let shownRef = null;
   let note = null;
   let loading = null;
+  // This copy of the page, to the server: several can be open and each says what it shows.
+  const PAGE = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  let rev = LIVE.rev || 0;
+  let told = '';
+  let toldAt = 0;
+  let acted = true;
+  let telling = null;
   const cur = () => lines[L().ref] || null;
   const inFocus = (l) => !about || !lines[l.ref] || lines[l.ref].about;
 
   function scale() {
     if (!size) return 1;
-    if (zoom === 'fit') return Math.max(0.3, Math.min(2, (wrap.clientWidth - 2) / (size.sheet.w + 48)));
+    const across = (wrap.clientWidth - 2) / (size.sheet.w + 48);
+    if (zoom === 'fit') return Math.max(0.3, Math.min(2, across));
+    // The whole sheet, with the caption under it: nothing of the page is below the pane.
+    if (zoom === 'page') return Math.max(0.3, Math.min(2, across, (wrap.clientHeight - 2) / size.h));
     return +zoom || 1;
+  }
+  // The panels sit beside the paper once the reader says so, and until they have, whenever the window is wide
+  // enough to spare the width: a portrait page loses nothing to a column at its side and a third of a wide
+  // window's height to panels above and below it.
+  const sideOn = () => (localStorage.bvSide ? localStorage.bvSide === 'on' : window.innerWidth >= 1200 && window.innerWidth >= window.innerHeight * 1.3);
+  function place() {
+    const on = sideOn();
+    document.body.classList.toggle('side', on);
+    $('#side').textContent = on ? 'Side panels on' : 'Side panels off';
   }
   function fitZoom() {
     if (!size) return;
@@ -461,6 +516,71 @@ function liveShell(app) {
     const pitch = size.sheet.w + 24;
     const sheetLeft = Math.floor(Math.max(0, r.left - 24) / pitch) * pitch * z;
     if (sheetLeft < wrap.scrollLeft || (r.left + r.width) * z > wrap.scrollLeft + wrap.clientWidth) wrap.scrollLeft = sheetLeft;
+  }
+  /** What this copy shows now: the selected line, what of the paper is inside the pane, the editor's unsaved wording. */
+  function look() {
+    const p = paper();
+    const z = scale();
+    const onPaper = view === 'paper' && p && size;
+    const l = L();
+    const inPane = (el) => { const r = el.getBoundingClientRect(); return r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth; };
+    return {
+      view,
+      selected: l.ref,
+      visible: onPaper ? p.visible({ left: wrap.scrollLeft / z, top: wrap.scrollTop / z, right: (wrap.scrollLeft + wrap.clientWidth) / z, bottom: (wrap.scrollTop + wrap.clientHeight) / z }) : [],
+      sheets: size ? size.pages : null,
+      zoom: Math.round(z * 100),
+      about,
+      draft: drafts[l.ref] ? drafts[l.ref].text : null,
+      marked: onPaper ? p.marked() : null,
+      cards: view === 'versions' ? [...document.querySelectorAll('[data-vcard]')].filter(inPane).map((c) => c.dataset.vcard) : null,
+    };
+  }
+  /**
+   * Tell the server what this copy shows, once things settle. `user` marks a
+   * report a person caused (a click, a scroll), which is how the server knows
+   * which of several open copies is the one being read.
+   */
+  function tell(user) {
+    acted = acted || !!user;
+    clearTimeout(telling);
+    telling = setTimeout(async () => {
+      const now = look();
+      const body = JSON.stringify(now);
+      // Unchanged, a report is worth sending again only to say a person is still here.
+      if (body === told && !(acted && Date.now() - toldAt > 3000)) return;
+      const user = acted;
+      acted = false;
+      told = body;
+      toldAt = Date.now();
+      try {
+        const r = await fetch('/api/look', { method: 'POST', headers: { 'content-type': 'application/json', 'x-lavish-token': LIVE.token }, body: JSON.stringify({ page: PAGE, user, look: now }) });
+        if (!r.ok) told = '';
+      } catch { told = ''; }
+    }, 200);
+  }
+  /** Held open by the server and answered when something was saved through it: the paper then takes the change in place. */
+  async function pulse() {
+    for (;;) {
+      try {
+        const r = await fetch(`/api/pulse?page=${PAGE}&rev=${rev}&boot=${LIVE.boot}`);
+        if (!r.ok) throw new Error(String(r.status));
+        const j = await r.json();
+        if (j.boot !== LIVE.boot) {
+          // The server was restarted: this copy's token and script are the old one's. Unsaved wording would be lost to a reload, so it waits for the reader.
+          if (!Object.keys(drafts).length) return location.reload();
+          note = { text: 'The page was restarted. Copy your unsaved wording, then reload.', kind: 'err' };
+          return sync();
+        }
+        if (j.rev !== rev) {
+          rev = j.rev;
+          if (j.about !== about) { about = j.about; $('#about').value = about; }
+          const p = paper();
+          if (p) p.pollNow();
+          loadLines();
+        }
+      } catch { await new Promise((ok) => { setTimeout(ok, 2000); }); }
+    }
   }
   function setView(next) {
     view = next === 'versions' ? 'versions' : 'paper';
@@ -531,6 +651,7 @@ function liveShell(app) {
     const p = paper();
     if (p) p.select(l.ref);
     if (shownRef !== l.ref) { shownRef = l.ref; reveal(); }
+    tell(false);
   }
 
   async function save(force) {
@@ -586,12 +707,17 @@ function liveShell(app) {
   for (const b of document.querySelectorAll('[data-zoom]')) {
     b.addEventListener('click', () => {
       const z = b.dataset.zoom;
-      setZoom(z === 'fit' ? 'fit' : z === '1' ? 1 : Math.max(0.3, Math.min(3, Math.round((scale() + +z) * 10) / 10)));
+      setZoom(z === 'fit' || z === 'page' ? z : z === '1' ? 1 : Math.max(0.3, Math.min(3, Math.round((scale() + +z) * 10) / 10)));
     });
   }
   $('#marks').addEventListener('click', () => { marksOn = !marksOn; localStorage.bvMarks = marksOn ? 'on' : 'off'; $('#marks').textContent = marksOn ? 'Marks on' : 'Marks off'; pushMarks(); });
   $('#marks').textContent = marksOn ? 'Marks on' : 'Marks off';
-  window.addEventListener('resize', fitZoom);
+  const flipSide = () => { localStorage.bvSide = sideOn() ? 'off' : 'on'; place(); fitZoom(); reveal(); tell(false); };
+  $('#side').addEventListener('click', flipSide);
+  place();
+  window.addEventListener('resize', () => { place(); fitZoom(); tell(false); });
+  // Scrolls do not bubble, so they are caught on the way down: the paper's pane, or the cards.
+  for (const type of ['pointerdown', 'keydown', 'scroll']) document.addEventListener(type, () => tell(true), true);
 
   window.BV = {
     pick(ref) {
@@ -605,11 +731,14 @@ function liveShell(app) {
       fitZoom();
       if (first) reveal();
       loadLines();
+      tell(false);
     },
+    looked: () => tell(true),
   };
   document.body.classList.toggle('paper', view === 'paper');
   for (const b of document.querySelectorAll('[data-view]')) b.classList.toggle('sel', b.dataset.view === view);
   loadLines();
+  pulse();
 
   return {
     sync,
@@ -635,6 +764,7 @@ function liveShell(app) {
       if (k === 'p') { setView(view === 'paper' ? 'versions' : 'paper'); return true; }
       if (k === 'e') { e.preventDefault(); ta.focus(); return true; }
       if (k === 'm') { $('#marks').click(); return true; }
+      if (k === 's') { flipSide(); return true; }
       if (view !== 'paper') return false;
       if (k === '+' || k === '=') { setZoom(Math.min(3, Math.round((scale() + 0.1) * 10) / 10)); return true; }
       if (k === '-') { setZoom(Math.max(0.3, Math.round((scale() - 0.1) * 10) / 10)); return true; }
@@ -652,9 +782,9 @@ function liveShell(app) {
  * the one(s) to use. Full screen button; the header folds away to a thin
  * strip. Order is the order versions were written or liked, never a judgment.
  */
-export function renderCards(side, { keys = [], token = '', about = '' } = {}) {
+export function renderCards(side, { keys = [], token = '', about = '', rev = 0, boot = '' } = {}) {
   const data = JSON.stringify(side).replace(/</g, '\\u003c');
-  const liveData = JSON.stringify({ token, about }).replace(/</g, '\\u003c');
+  const liveData = JSON.stringify({ token, about, rev, boot }).replace(/</g, '\\u003c');
   const shapeData = JSON.stringify(keys.map((k) => ({ spoken: k.spoken, svg: k.svg }))).replace(/</g, '\\u003c');
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -703,13 +833,20 @@ details{font-size:14px;color:var(--mute);margin:2px 0 8px}details ul{margin:4px 
 .note{color:var(--mute);font-size:14px;margin:6px 0}body.hats .cc .text{line-height:1.85}.vid{font-weight:700;color:var(--ink);font-size:15px}.lid{font-weight:800;color:var(--ink);margin-right:8px;font-size:26px;vertical-align:middle}.cc .vid{font-size:18px}
 mark{background:var(--warnbg);color:var(--warn);padding:0 3px;border-radius:3px}
 .keys{font-size:12px;color:var(--mute);text-align:center;margin-top:8px}kbd{border:1px solid var(--line);border-radius:4px;padding:0 5px;font-size:11px}
+body.side{--side:clamp(340px,26vw,440px);display:grid;grid-template-columns:minmax(0,1fr) var(--side);grid-template-rows:auto minmax(0,1fr)}
+body.side #paperpane,body.side main{grid-column:1;grid-row:1/3}body.side main{max-width:none}
+body.side header{grid-column:2;grid-row:1;border-left:1px solid var(--line);padding:10px 14px;max-height:50vh;overflow:auto}body.side .tools{margin-left:0}
+body.side #dock{grid-column:2;grid-row:2;border-top:0;border-left:1px solid var(--line);padding:10px 14px 12px;display:flex;flex-direction:column;min-height:0;overflow:auto}
+body.side .dk-head{flex-wrap:wrap}body.side .dk-head .sp{display:none}body.side .dk-head [data-line="-1"]{order:1}body.side .dk-id{order:2;flex:1;text-align:center}body.side .dk-head [data-line="1"]{order:3}body.side .dk-head .where{order:4;flex:1 1 100%}body.side .beadchip{order:5}body.side #dk-versions{order:6;margin-left:auto}
+body.side #ed{flex-direction:column;align-items:stretch;flex:1;min-height:160px}body.side #ed textarea{flex:1;min-height:120px;resize:none}body.side .ed-btns{flex-direction:row;flex-wrap:wrap}
+body.side .float{right:calc(var(--side) + 14px)}
 </style></head><body>
 <header><div class="full"><h1>Bullet versions</h1><span class="meta">${esc(side.payload)}${side.review_bead ? ` · bead ${esc(side.review_bead)}` : ''}</span></div>
 <span class="meta"><span id="kept"></span><span id="pages"></span></span><div class="chips full" id="chips"></div>
 <div class="tools"><span class="seg"><button data-view="paper" title="The résumé at paper size (P)">Paper</button><button data-view="versions" title="The versions of one line (P)">Versions</button></span>
 <label class="about" title="Put the lines on a subject forward: other lines dim and line stepping skips them">About <input id="about" size="10" placeholder="e.g. testing"> <span id="aboutn"></span></label>
-<span class="zoomer"><button data-zoom="-0.1" title="Smaller (-)">−</button><span id="zoom">100%</span><button data-zoom="0.1" title="Larger (+)">+</button><button data-zoom="fit" title="Fit the sheet to the pane (0)">Fit</button><button data-zoom="1" title="Paper size">100%</button></span>
-<button id="marks" title="Status dots beside each line (M)">Marks on</button><button id="fold" title="Fold the header (H)">Fold header</button><button id="hats" title="Cursorless hats on the words (T)">Hats</button><button id="fs" title="Full screen (F)">Full screen</button></div></header>
+<span class="zoomer"><button data-zoom="-0.1" title="Smaller (-)">−</button><span id="zoom">100%</span><button data-zoom="0.1" title="Larger (+)">+</button><button data-zoom="fit" title="Fit the sheet to the pane (0)">Fit</button><button data-zoom="page" title="The whole sheet in the pane">Page</button><button data-zoom="1" title="Paper size">100%</button></span>
+<button id="side" title="Tabloid (wide window) layout: the menus and the editor beside the paper, not above and below it (S)">Side panels off</button><button id="marks" title="Status dots beside each line (M)">Marks on</button><button id="fold" title="Fold the header (H)">Fold header</button><button id="hats" title="Cursorless hats on the words (T)">Hats</button><button id="fs" title="Full screen (F)">Full screen</button></div></header>
 <button id="unfold" class="float" title="Show the header (H)">☰ Header</button>
 <section id="paperpane"><div id="paperwrap"><div id="paperzoom"><iframe id="paper" src="/paper" title="The résumé at paper size"></iframe></div></div></section>
 <main id="app"></main>
@@ -738,7 +875,7 @@ function ctx(l){const c=(l.claims||[]).map(c=>'<li><span class="basis'+(c.basis=
 function cards(l){if(!l.versions.length)return '<div class="stage"><p class="note">No versions yet for this line.</p></div>';
  return '<div class="grid all">'+l.versions.map(v=>{const on=liked(l).includes(v.id),k=kept(l).includes(v.id);
   return '<div class="cc'+(k?' k':on?' l':'')+foc(v.id)+'" data-vcard="'+v.id+'">'+shp(l,v.id)+'<div class="row"><span class="vid">'+v.id+'</span><span class="angle">'+esc(v.angle)+'</span><span class="sp">'+v.text.length+' chars</span></div><div class="text" data-raw="'+esc(v.text)+'">'+mk(v.text)+'</div><div class="row"><span class="sp"></span><button data-like="'+v.id+'" class="'+(on?'on':'')+'">'+(on?'♥ Liked':'♡ Like')+'</button><button data-keep="'+v.id+'" class="'+(k?'kept':'')+'">'+(k?'Kept ✓':'Keep')+'</button><button data-edit="'+v.id+'" title="Load this wording into the editor below">Edit from this</button></div></div>'}).join('')+'</div>'
- +'<div class="keys"><kbd>1</kbd>–<kbd>9</kbd> like that version · <kbd>C</kbd> compare liked · <kbd>J</kbd>/<kbd>K</kbd> next/previous line · <kbd>P</kbd> paper · <kbd>E</kbd> edit · <kbd>F</kbd> full screen · <kbd>H</kbd> fold header</div>'}
+ +'<div class="keys"><kbd>1</kbd>–<kbd>9</kbd> like that version · <kbd>C</kbd> compare liked · <kbd>J</kbd>/<kbd>K</kbd> next/previous line · <kbd>P</kbd> paper · <kbd>E</kbd> edit · <kbd>S</kbd> side panels · <kbd>F</kbd> full screen · <kbd>H</kbd> fold header</div>'}
 function shp(l,id){const k=SH[l.versions.findIndex(v=>v.id===id)];if(!k)return '';return '<span class="shape" title="Say: '+esc(k.spoken)+'">'+k.svg+'<span>'+esc(k.spoken)+'</span></span>'}
 function foc(id){return S.focus&&S.focus.line===st.line&&S.focus.id===id?' focus':''}
 function compare(l){const ids=liked(l);if(!ids.length)return '<div class="stage"><p class="note">Nothing liked on this line yet. Go through the cards and Like the ones worth a second look.</p><button data-mode="cards">Back to cards</button></div>';
@@ -846,7 +983,11 @@ function flag(argv, name, dflt) {
 }
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
-const POSTS = new Set(['/api/accept', '/api/like', '/api/own', '/api/update', '/api/edit']);
+const POSTS = new Set(['/api/accept', '/api/like', '/api/own', '/api/update', '/api/edit', '/api/look', '/api/set']);
+// A pulse is held this long at most, so a copy of the page that went away without closing its request is dropped soon after.
+const PULSE_MS = 25000;
+// Twice a pulse and a little: a copy of the page not heard from for this long is closed.
+const OPEN_MS = 60000;
 const HTML = 'text/html; charset=utf-8';
 
 /** The lines of the résumé as the beads have them now, each with its flags. */
@@ -865,6 +1006,7 @@ export function bulletServer(payloadPath, {
   resumeId = null, about = '', format = null, doSync = false, store = 'brain',
   keys: givenKeys = null, keysMod = null, embedDir = defaultEmbedDir(), cursorlessRoot = undefined,
   token = randomBytes(16).toString('hex'),
+  pulseMs = PULSE_MS, openMs = OPEN_MS,
 } = {}) {
   const sc = sidecarPath(payloadPath);
   if (!existsSync(sc)) {
@@ -898,6 +1040,82 @@ export function bulletServer(payloadPath, {
     }
     return shown.render;
   };
+  /** The lines and every field of a render. Reads no store: where each text came from is worked out from the render's own read. */
+  const fieldsOf = (render, about = subject) => {
+    const lines = readLines(payloadPath, { about }, render);
+    const marked = resolveLive(payloadPath, resumeId, { idx: render.idx, resumeBead: render.resumeBead, payload: pathMarked(JSON.parse(readFileSync(payloadPath, 'utf8'))), warn: () => {} }).payload;
+    return { lines, fields: pageFields(render, { lines, marked }) };
+  };
+
+  // What changes on the open copies of the page: `rev` counts the saves made through this server, and each copy
+  // holds a request open (a pulse) that is answered the moment it moves, so a save is on screen without a reload.
+  const boot = randomBytes(6).toString('hex');
+  let subject = about;
+  let rev = 0;
+  const waiting = new Set();
+  const changed = () => {
+    shown = null;
+    rev += 1;
+    for (const answer of [...waiting]) answer();
+  };
+  // page id -> { look, at, acted, seen }: what each open copy last said it shows.
+  const looks = new Map();
+  /** The copy of the page a person used last, among those still open. Copies not heard from are forgotten here. */
+  const current = () => {
+    for (const [page, p] of looks) if (Date.now() - p.seen > openMs) looks.delete(page);
+    return [...looks.values()].sort((a, b) => b.acted - a.acted || b.at - a.at)[0] ?? null;
+  };
+  /** Where the reader is: the selected line and what is on screen, each as the field it is now. */
+  const lookNow = (render) => {
+    const cur = current();
+    if (!cur) return { open: false, copies: 0, rev, about: subject, selected: null, visible: [], fields: [] };
+    const { look } = cur;
+    // The About box is each copy's own; the lines are marked by the subject this copy has in it.
+    const { fields } = fieldsOf(render, look.about ?? subject);
+    const byName = new Map(fields.map((f) => [f.field, f]));
+    const visible = [];
+    const others = new Map();
+    for (const { ref, page } of look.visible) {
+      const line = byName.get(ref);
+      if (line?.line !== undefined) { visible.push({ ...line, page }); continue; }
+      // A tagged block that is not a line (a job's heading, the header, a skills row) stands for the fields under it.
+      const stem = ref.replace(/#frame$/, '').replace(/^candidate\.(title|contacts)$/, 'candidate');
+      for (const f of fields) {
+        if (f.line !== undefined || others.has(f.field)) continue;
+        if (f.field === stem || f.field.startsWith(`${stem}.`) || f.field.startsWith(`${stem}[`)) others.set(f.field, { ...f, page });
+      }
+    }
+    const selected = byName.get(look.selected);
+    return {
+      open: true,
+      copies: looks.size,
+      seen: new Date(cur.seen).toISOString(),
+      ago: Math.round((Date.now() - cur.seen) / 100) / 10,
+      rev,
+      view: look.view,
+      about: look.about ?? subject,
+      zoom: look.zoom,
+      sheets: look.sheets,
+      selected: selected ? { ...selected, ...(look.draft === null ? {} : { draft: look.draft }) } : null,
+      marked: look.marked,
+      visible,
+      fields: [...others.values()],
+      ...(look.cards ? { cards: look.cards } : {}),
+    };
+  };
+  const clip = (v, max) => (typeof v === 'string' ? v.slice(0, max) : null);
+  /** A copy of the page's report of what it shows, kept to the shape lookNow() reads. */
+  const lookOf = (b) => ({
+    view: b.view === 'versions' ? 'versions' : 'paper',
+    selected: clip(b.selected, 200),
+    visible: (Array.isArray(b.visible) ? b.visible : []).slice(0, 500).filter((v) => typeof v?.ref === 'string').map((v) => ({ ref: v.ref.slice(0, 200), page: Number.isInteger(v.page) ? v.page : null })),
+    sheets: Number.isInteger(b.sheets) ? b.sheets : null,
+    zoom: Number.isFinite(b.zoom) ? b.zoom : null,
+    about: clip(b.about, 200),
+    draft: clip(b.draft, 5000),
+    marked: typeof b.marked?.text === 'string' ? { ref: clip(b.marked.ref, 200), text: b.marked.text.slice(0, 2000) } : null,
+    cards: Array.isArray(b.cards) ? b.cards.slice(0, 100).map((c) => String(c).slice(0, 40)) : null,
+  });
   /** The sidecar with a line for every line the résumé has now, each showing its current text. */
   const sideNow = () => {
     const side = loadSidecar(payloadPath);
@@ -925,7 +1143,7 @@ export function bulletServer(payloadPath, {
       const url = new URL(req.url, 'http://127.0.0.1');
       const path = url.pathname;
       if (req.method === 'GET') {
-        if (path === '/') return send(200, HTML, renderCards(sideNow(), { keys, token, about }));
+        if (path === '/') return send(200, HTML, renderCards(sideNow(), { keys, token, about: subject, rev, boot }));
         if (path === '/paper') {
           let r;
           try { r = live(); } catch (e) { return send(503, HTML, `<!doctype html><meta charset="utf-8"><body style="font:15px/1.5 system-ui;padding:24px;color:#fff;background:#6f737a"><p>The paper view reads the bead stores, and they could not be read.</p><pre>${esc(e.message)}</pre></body>`); }
@@ -933,8 +1151,36 @@ export function bulletServer(payloadPath, {
           return send(200, HTML, paperDoc(await printReady(r.html, { format: sheet, country: r.payload.country }), { format: sheet, embed: hasEmbed(embedDir) }));
         }
         if (path === '/poll') {
-          const a = pollAnswer(live(), { v: url.searchParams.get('v'), s: url.searchParams.get('s') });
+          const r = live();
+          const [v, shape] = [url.searchParams.get('v'), url.searchParams.get('s')];
+          // A change outside the tagged elements (a job's title, its dates, a bullet added) is one pollAnswer() either
+          // does not see (no tagged element changed) or answers with a reload of the paper. The sheets take the new
+          // document's body in place instead, so the reader keeps their place.
+          if (shape && shape !== r.struct) return send(200, HTML, `<div id="bv-sheets" hx-swap-oob="innerHTML">${/<body[^>]*>([\s\S]*)<\/body>/i.exec(r.html)[1]}</div>`);
+          const a = pollAnswer(r, { v, s: shape });
           return send(a.code, HTML, a.body, a.headers);
+        }
+        if (path === '/api/pulse') {
+          // A copy that holds a pulse is open, whether or not anything on it moves.
+          const heard = () => { const page = looks.get(url.searchParams.get('page')); if (page) page.seen = Date.now(); };
+          heard();
+          let timer = null;
+          const answer = () => {
+            clearTimeout(timer);
+            waiting.delete(answer);
+            heard();
+            json(200, { rev, boot, about: subject });
+          };
+          if (url.searchParams.get('rev') !== String(rev) || url.searchParams.get('boot') !== boot) return answer();
+          timer = setTimeout(answer, pulseMs);
+          waiting.add(answer);
+          res.on('close', () => { clearTimeout(timer); waiting.delete(answer); });
+          return undefined;
+        }
+        if (path === '/api/look' || path === '/api/fields') {
+          let r;
+          try { r = live(); } catch (e) { return json(503, { error: `The bead stores could not be read: ${e.message}` }); }
+          return json(200, path === '/api/look' ? lookNow(r) : { about: subject, fields: fieldsOf(r).fields });
         }
         if (path === '/htmx.min.js') return send(200, 'text/javascript; charset=utf-8', readFileSync(HTMX_SRC));
         const vendor = /^\/vendor\/lib-embed\/([\w.-]+\.js(?:\.map)?)$/.exec(path);
@@ -945,8 +1191,8 @@ export function bulletServer(payloadPath, {
           let r;
           try { r = live(); } catch (e) { return json(503, { error: `The bead stores could not be read: ${e.message}` }); }
           sideNow();
-          const subject = url.searchParams.has('about') ? url.searchParams.get('about') : about;
-          return json(200, { about: subject, lines: readLines(payloadPath, { about: subject }, r) });
+          const asked = url.searchParams.has('about') ? url.searchParams.get('about') : subject;
+          return json(200, { about: asked, lines: readLines(payloadPath, { about: asked }, r) });
         }
         return send(404, 'text/plain', 'not found');
       }
@@ -954,6 +1200,14 @@ export function bulletServer(payloadPath, {
       if (req.headers['x-lavish-token'] !== token) return send(403, 'text/plain', 'bad token');
       try {
         const b = JSON.parse(await readBody(req) || '{}');
+        if (path === '/api/look') {
+          if (typeof b.page !== 'string' || !b.page || b.page.length > 40) return send(400, 'text/plain', 'a look names its page');
+          current();
+          const was = looks.get(b.page);
+          const at = Date.now();
+          looks.set(b.page, { look: lookOf(b.look ?? {}), at, seen: at, acted: b.user === true || !was ? at : was.acted });
+          return json(200, { ok: true });
+        }
         if (path === '/api/edit') {
           // A save is judged against the bead as it is now, not against a read from a moment ago.
           shown = null;
@@ -961,8 +1215,27 @@ export function bulletServer(payloadPath, {
           const out = saveLine(line, b.text, { base: b.base, force: b.force === true, source: voiceSource() });
           if (out.conflict) return json(409, out);
           shown = null;
-          if (out.saved) console.log(`saved ${out.bead} (${line.ref})${out.lapsed ? '; its confirmation lapsed' : ''}`);
+          if (out.saved) { changed(); console.log(`saved ${out.bead} (${line.ref})${out.lapsed ? '; its confirmation lapsed' : ''}`); }
           return json(200, out);
+        }
+        if (path === '/api/set') {
+          const key = b.field ?? b.line ?? b.bead;
+          // The About box is the one field that is the page's own: it has no home to save to and no earlier text to protect.
+          if (key === 'about') {
+            const was = subject;
+            subject = String(b.text ?? '').trim().slice(0, 200);
+            if (subject !== was) changed();
+            return json(200, { saved: subject !== was, ...(subject === was ? { same: true } : {}), field: 'about', home: 'page', was: { text: was }, now: { text: subject } });
+          }
+          // Judged against each home as it is now, as a line's save is.
+          shown = null;
+          const r = live();
+          const { lines, fields } = fieldsOf(r);
+          const field = findField(fields, key, { selected: current()?.look.selected });
+          const out = saveField(field, b.text, { live: r, lines, payloadPath, base: b.base, force: b.force === true, source: voiceSource() });
+          if (out.conflict) return json(409, { ...out, field: field.field });
+          if (out.saved) { changed(); console.log(`saved ${field.field} to ${out.bead ?? 'the payload file'}${out.lapsed ? '; its confirmation lapsed' : ''}`); }
+          return json(200, { ...out, field: field.field });
         }
         const s = loadSidecar(payloadPath);
         if (path === '/api/update') {
@@ -980,7 +1253,23 @@ export function bulletServer(payloadPath, {
       } catch (e) { return send(400, 'text/plain', e.message); }
     } catch (e) { return send(500, 'text/plain', e.message); }
   });
-  return { server, token, ready };
+  /** Answer the pulses still held, so the server can close. */
+  const stop = () => { for (const answer of [...waiting]) answer(); clearTimeout(syncTimer); };
+  return { server, token, ready, stop };
+}
+
+/**
+ * Where a running `serve` says how to reach it, beside the payload: its port
+ * and the page's token, for `page` on the same machine. The token keeps other
+ * web origins from posting to the page; it is no secret from this user's own
+ * files, which can already write every bead.
+ */
+export const pageFilePath = (payloadPath) => `${payloadPath.replace(/\.json$/, '')}.page.json`;
+
+export function writePageFile(payloadPath, { port, token }) {
+  const file = pageFilePath(payloadPath);
+  writeFileSync(file, `${JSON.stringify({ pid: process.pid, port, token, started: now() }, null, 2)}\n`, { mode: 0o600 });
+  return file;
 }
 
 function serve(payloadPath, argv) {
@@ -995,7 +1284,7 @@ function serve(payloadPath, argv) {
       console.log(`no bead bindings yet: created ${added.length}`);
     }
   } catch (e) { console.error(`bindings: ${e.message}`); }
-  const { server } = bulletServer(payloadPath, {
+  const { server, token } = bulletServer(payloadPath, {
     resumeId: resumeId === true ? null : resumeId,
     about: String(flag(argv, 'about', '') || ''),
     format: flag(argv, 'format', null),
@@ -1005,7 +1294,12 @@ function serve(payloadPath, argv) {
     embedDir,
     cursorlessRoot: flag(argv, 'cursorless', undefined) || undefined,
   });
-  server.listen(port, '127.0.0.1', () => console.log(`bullet versions: http://127.0.0.1:${port}/  (${sidecarPath(payloadPath)})${hasEmbed(embedDir) ? `  cursorless: ${embedDir}` : `  hats: off (no lib-embed build in ${embedDir})`}`));
+  server.listen(port, '127.0.0.1', () => {
+    const file = writePageFile(payloadPath, { port: server.address().port, token });
+    // A page file that outlives its server would send `page` to a dead port, or to whatever listens there next.
+    for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { rmSync(file, { force: true }); process.exit(0); });
+    console.log(`bullet versions: http://127.0.0.1:${server.address().port}/  (${sidecarPath(payloadPath)})${hasEmbed(embedDir) ? `  cursorless: ${embedDir}` : `  hats: off (no lib-embed build in ${embedDir})`}`);
+  });
 }
 
 function printLine(l) {
@@ -1014,10 +1308,96 @@ function printLine(l) {
   for (const f of l.flags) console.log(`    ! ${f.check}: ${f.problem}`);
 }
 
+const shortText = (text, max = 110) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+
+function printField(f) {
+  const home = f.home === 'bead' ? `${f.bead}${f.status ? ` ${f.status}` : ''}` : f.home === 'payload' ? 'payload file' : 'read only';
+  console.log(`${f.line === undefined ? '  ' : String(f.line).padStart(2)}  ${f.field}  hash ${f.hash ?? '-'}  ${home}${f.page ? `  sheet ${f.page}` : ''}`);
+  console.log(`    ${f.line === undefined ? shortText(f.text) : f.text}`);
+  if (f.draft !== undefined) console.log(`    unsaved in the editor: ${f.draft}`);
+  for (const flagged of f.flags ?? []) console.log(`    ! ${flagged.check}: ${flagged.problem}`);
+  if (!f.editable) console.log(`    (${f.why})`);
+}
+
+/**
+ * `page`: the open page's own tool, for an agent with a shell on the machine
+ * that serves it. It asks the running server, so a line's number and a field's
+ * name mean what they mean on the page (same résumé bead, same order), and a
+ * save is on the open page at once.
+ */
+async function pageTool(payloadPath, args, rest) {
+  const file = pageFilePath(payloadPath);
+  if (!existsSync(file)) { console.error(`no page is being served for this payload (no ${basename(file)}): start it with  node bullet-versions.mjs serve ${payloadPath}`); return 1; }
+  const at = JSON.parse(readFileSync(file, 'utf8'));
+  const call = async (path, body) => {
+    let res;
+    try {
+      res = await fetch(`http://127.0.0.1:${at.port}${path}`, body ? { method: 'POST', headers: { 'content-type': 'application/json', 'x-lavish-token': at.token }, body: JSON.stringify(body) } : {});
+    } catch (e) {
+      throw new Error(`the page for this payload does not answer on port ${at.port} (${e.cause?.code ?? e.message}): start it again with serve`);
+    }
+    const raw = await res.text();
+    let value;
+    try { value = JSON.parse(raw); } catch { value = null; }
+    return { status: res.status, value, raw };
+  };
+  const asJson = !!flag(rest, 'json', false);
+  const [verb = 'look', key] = args;
+
+  if (verb === 'look' || verb === 'fields') {
+    const r = await call(`/api/${verb}`);
+    if (r.status !== 200) { console.error(r.value?.error ?? r.raw); return 1; }
+    if (asJson) { console.log(JSON.stringify(r.value)); return 0; }
+    if (verb === 'fields') { r.value.fields.forEach(printField); return 0; }
+    const v = r.value;
+    if (!v.open) { console.log('no copy of the page is open, so nobody is looking at a line. `page fields` lists every field.'); return 0; }
+    console.log(`open in ${v.copies} ${v.copies === 1 ? 'window' : 'windows'}, heard from ${v.ago}s ago · ${v.view === 'paper' ? `paper view, ${v.sheets} ${v.sheets === 1 ? 'sheet' : 'sheets'}, zoom ${v.zoom}%` : 'versions view'}${v.about ? ` · about "${v.about}"` : ''}`);
+    console.log('selected:');
+    if (v.selected) printField(v.selected); else console.log('    a line the résumé no longer has');
+    if (v.marked) console.log(`highlighted${v.marked.ref ? ` in ${v.marked.ref}` : ''}: ${v.marked.text}`);
+    if (v.view === 'versions') { console.log(`version cards on screen: ${(v.cards ?? []).join(', ') || 'none'}`); return 0; }
+    console.log(`lines on screen (${v.visible.length}):`);
+    v.visible.forEach(printField);
+    if (v.fields.length) { console.log(`other fields on screen (${v.fields.length}):`); v.fields.forEach(printField); }
+    return 0;
+  }
+
+  if (verb === 'set') {
+    const base = typeof flag(rest, 'base', null) === 'string' ? flag(rest, 'base', null) : null;
+    const force = !!flag(rest, 'force', false);
+    const typed = args.slice(2).join(' ');
+    if (!key || (!typed && key !== 'about')) { console.error('usage: node bullet-versions.mjs page <payload.json> set <field|line|bead|selected> <text|-> --base=<hash>   (- reads the text from stdin)'); return 2; }
+    if (!base && !force && key !== 'about') {
+      console.error('set needs --base=<hash>: the hash `page` printed for this field when you read it, so a field that changed since is not overwritten. --force saves regardless.');
+      return 2;
+    }
+    const r = await call('/api/set', { field: key, text: typed === '-' ? readFileSync(0, 'utf8') : typed, base, force });
+    if (asJson && r.value) console.log(JSON.stringify(r.value));
+    if (r.status === 409) {
+      console.error(`not saved: ${r.value.field} changed since hash ${base} was read.`);
+      console.error(`  it now reads (hash ${r.value.conflict.hash}): ${r.value.conflict.text}`);
+      console.error('  read it again with `page`, or pass --force to save over it.');
+      return 3;
+    }
+    if (r.status !== 200) { console.error(`not saved: ${r.raw}`); return 1; }
+    if (asJson) return 0;
+    const out = r.value;
+    if (out.same) { console.log(`${out.field} already reads this; nothing saved`); return 0; }
+    console.log(`saved ${out.field} to ${out.home === 'bead' ? `bead ${out.bead}` : out.home === 'payload' ? `the payload file at ${out.path}` : 'the page'}${out.now.hash ? `  hash ${out.now.hash}` : ''}${out.now.status ? `  ${out.now.status}` : ''}`);
+    console.log(`  was: ${out.was.text}`);
+    console.log(`  now: ${out.now.text}`);
+    if (out.lapsed) console.log('  its bead\'s confirmation was for the old wording and no longer applies; a person confirms the new text');
+    for (const flagged of out.flags ?? []) console.log(`  ! ${flagged.check}: ${flagged.problem}`);
+    return 0;
+  }
+  console.error('usage: node bullet-versions.mjs page <payload.json> [look|fields|set <field> <text> --base=<hash>] [--json]');
+  return 2;
+}
+
 async function main(argv) {
   if (argv.includes('--self-test')) return selfTest();
   const [cmd, file, ...rest] = argv;
-  if (!cmd || !file) { console.error('usage: node bullet-versions.mjs <init|add|show|accept|unaccept|own|update|lines|edit|render|serve|sync|apply> <payload.json> ...'); return 2; }
+  if (!cmd || !file) { console.error('usage: node bullet-versions.mjs <init|add|show|accept|unaccept|own|update|lines|edit|page|render|serve|sync|apply> <payload.json> ...'); return 2; }
   const payloadPath = resolve(file);
   const payload = JSON.parse(readFileSync(payloadPath, 'utf8'));
   const sc = sidecarPath(payloadPath);
@@ -1027,6 +1407,7 @@ async function main(argv) {
 
   // These read the résumé from the beads and need no sidecar of versions.
   if (cmd === 'serve') { serve(payloadPath, rest); return undefined; }
+  if (cmd === 'page') return pageTool(payloadPath, args, rest);
   if (cmd === 'lines') {
     const lines = readLines(payloadPath, { resumeId, about: named('about') ?? '' }).filter((l) => l.about);
     if (flag(rest, 'json', false)) console.log(JSON.stringify(lines.map(({ n, ref, bead, status, hash, editable, why, flags, text }) => ({ n, ref, bead, status, hash, editable, ...(why ? { why } : {}), flags, text }))));
